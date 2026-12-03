@@ -109,6 +109,13 @@ temporary name.
   and which can not be undone now, as what they change on disk changed since. `unapply`
   undoes the last apply as if it never ran, with what was pending before it (`pending`)
   pending again, while other changes are pending.
+- **No trash.** A network share has no trash on macOS and Windows, nor does a removable
+  drive on Windows (`trash::has_trash`). Nothing there is deleted for good unless the
+  frontend passes its path as `for_good` (to `apply_only` and the undos), once the user
+  said so: `deletes_for_good` on an action or an undo step says what would be. Otherwise
+  the apply or undo changes nothing (`KoilError::NoTrash`, `Blocked::NoTrash`), as Windows'
+  shell would delete it for good, unasked. What was deleted for good stays in the history
+  as a step that can not be undone (`Undo::Lost`); the rest of its apply still can be.
 - **Changes on disk.** `sync` reads the open dir again while the user is still editing,
   and returns how their listing should change to show what is on disk now: new entries,
   gone ones, and renamed or moved ones (found by their inode, or creation time on Windows),

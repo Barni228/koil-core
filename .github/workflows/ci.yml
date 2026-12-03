@@ -18,4 +18,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # a share of the runner's own, for `test_share` (`KOIL_TEST_SHARE`): a network share
+      # has no recycle bin, where Windows' shell deletes for good what it is asked to trash
+      - name: Share a dir
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path C:\koil-share | Out-Null
+          New-SmbShare -Name koil-share -Path C:\koil-share -FullAccess Everyone | Out-Null
+          "KOIL_TEST_SHARE=\\localhost\koil-share" >> $env:GITHUB_ENV
       - run: cargo test --locked

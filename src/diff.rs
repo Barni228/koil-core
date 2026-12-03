@@ -164,6 +164,8 @@ impl Diff {
                     self.without_id.remove(&trashed.original);
                 }
                 Undo::Rename(from, to) => self.follow(from, to),
+                // never runs: what it brings back was deleted for good
+                Undo::Lost(_) => {}
             }
         }
         self.with_id.retain(|_, change| !unchanged(change));

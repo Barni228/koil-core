@@ -1,12 +1,25 @@
 use crate::trash::{self, Contents, Trashed};
 use crate::{Action, on_disk, rebase, shown};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, io, thread};
 
 impl Action {
-    /// Run this action on the filesystem, deleted paths are moved to the trash
+    /// What this action deletes for good, if it is a delete and there is no trash to move it
+    /// to (see [`trash::has_trash`]), which a frontend asks user about before it lets the
+    /// apply do it (its `for_good`, see [`Koil::apply_only`](crate::Koil::apply_only))
+    /// Asks the disk, which a frontend calls only on what it shows
+    pub fn deletes_for_good(&self) -> Option<&Path> {
+        match self {
+            Action::DeleteFile(n) | Action::DeleteDir(n) if !trash::has_trash(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Run this action on the filesystem, deleted paths are moved to the trash, and where
+    /// there is none, it fails (see [`trash::trash`])
     /// Never overwrites an existing path, the planner makes sure it was removed first
     /// Returns the step that reverts it, or `None` if it changed nothing
     pub fn run(&self) -> io::Result<Option<Undo>> {
@@ -59,7 +72,8 @@ impl fmt::Display for Action {
 }
 
 /// A step that reverts an [`Action`] that was run
-/// Nothing is deleted for good, what the action created is moved to the trash
+/// Nothing is deleted for good, what the action created is moved to the trash, unless there
+/// is none and user says so (see [`Undo::deletes_for_good`])
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Undo {
     /// Move a created path to the trash
@@ -71,6 +85,10 @@ pub enum Undo {
         #[serde(with = "crate::serde_path")] PathBuf,
         #[serde(with = "crate::serde_path")] PathBuf,
     ),
+    /// Bring back what the apply deleted for good, where there was no trash to move it to,
+    /// which can never run: it keeps what was done in the history, where it is blocked
+    /// ([`Blocked::DeletedForGood`]), and the other steps of its apply can still be undone
+    Lost(#[serde(with = "crate::serde_path")] PathBuf),
 }
 
 impl Undo {
@@ -82,14 +100,27 @@ impl Undo {
             }
             Undo::Restore(t) => trash::restore(t)?,
             Undo::Rename(s, d) => Action::Rename(s.clone(), d.clone()).run().map(|_| ())?,
+            Undo::Lost(n) => return Err(io::Error::other(deleted_for_good(n))),
         }
         Ok(())
+    }
+
+    /// What this step deletes for good, if it trashes what an apply made and there is no
+    /// trash to move it to (see [`trash::has_trash`]), which a frontend asks user about
+    /// before it lets the undo do it (its `for_good`, see
+    /// [`Koil::undo_some`](crate::Koil::undo_some))
+    /// Asks the disk, which a frontend calls only on what it shows
+    pub fn deletes_for_good(&self) -> Option<&Path> {
+        match self {
+            Undo::Trash(n) if !trash::has_trash(n) => Some(n),
+            _ => None,
+        }
     }
 
     /// The paths this step changes on disk: what it trashes, restores, or moves, and where to
     pub fn paths(&self) -> Vec<&Path> {
         match self {
-            Undo::Trash(p) => vec![p],
+            Undo::Trash(p) | Undo::Lost(p) => vec![p],
             Undo::Restore(t) => vec![&t.original],
             Undo::Rename(s, d) => vec![s, d],
         }
@@ -98,11 +129,46 @@ impl Undo {
     /// [`Undo::paths`], to change them
     pub(crate) fn paths_mut(&mut self) -> Vec<&mut PathBuf> {
         match self {
-            Undo::Trash(p) => vec![p],
+            Undo::Trash(p) | Undo::Lost(p) => vec![p],
             Undo::Restore(t) => vec![&mut t.original],
             Undo::Rename(s, d) => vec![s, d],
         }
     }
+}
+
+/// Why what was at `path` can not come back
+fn deleted_for_good(path: &Path) -> String {
+    format!(
+        "`{}` was deleted for good, as its folder had no trash",
+        shown(path)
+    )
+}
+
+/// What may be deleted for good where there is no trash (see [`trash::has_trash`]): what user
+/// said may, or anything, to tell what else would stop an undo
+pub(crate) enum ForGood<'a> {
+    Any,
+    Only(HashSet<&'a Path>),
+}
+
+impl<'a> ForGood<'a> {
+    pub(crate) fn only(paths: &'a [PathBuf]) -> ForGood<'a> {
+        ForGood::Only(paths.iter().map(PathBuf::as_path).collect())
+    }
+
+    /// Whether `path` may be deleted for good, if it has to be
+    pub(crate) fn allows(&self, path: &Path) -> bool {
+        match self {
+            ForGood::Any => true,
+            ForGood::Only(paths) => paths.contains(path),
+        }
+    }
+}
+
+/// Delete what is at `path` for good, where there is no trash (see [`trash::has_trash`]) and
+/// user said so: a dir with everything in it, a link itself
+pub(crate) fn delete_for_good(path: &Path) -> io::Result<()> {
+    remove(path, &mut false)
 }
 
 /// Why an [`Undo`] step can not run now (see [`Undoable::blocked`](crate::Undoable::blocked))
@@ -114,6 +180,11 @@ pub enum Blocked {
     Taken(#[serde(with = "crate::serde_path")] PathBuf),
     /// What it restores is no longer in the trash (it was emptied)
     NotInTrash(#[serde(with = "crate::serde_path")] PathBuf),
+    /// What it brings back was deleted for good (see [`Undo::Lost`])
+    DeletedForGood(#[serde(with = "crate::serde_path")] PathBuf),
+    /// What it trashes has no trash to go to (see [`trash::has_trash`]), and user did not say
+    /// it may be deleted for good
+    NoTrash(#[serde(with = "crate::serde_path")] PathBuf),
 }
 
 impl fmt::Display for Blocked {
@@ -122,22 +193,30 @@ impl fmt::Display for Blocked {
             Blocked::Missing(p) => write!(f, "`{}` is gone", shown(p)),
             Blocked::Taken(p) => write!(f, "`{}` already exists", shown(p)),
             Blocked::NotInTrash(p) => write!(f, "`{}` is no longer in the trash", shown(p)),
+            Blocked::DeletedForGood(p) => write!(f, "{}", deleted_for_good(p)),
+            Blocked::NoTrash(p) => write!(
+                f,
+                "`{}` can not go to the trash, as its folder has none",
+                shown(p)
+            ),
         }
     }
 }
 
 /// Checks that `steps` can run in order now, as far as can be told without running them:
 /// what each one trashes or moves is there, where it puts something is free and in a dir
-/// that is there, and what it restores is still in the trash (asked of `trash`)
+/// that is there, what it restores is still in the trash (asked of `trash`), and what it
+/// trashes where there is no trash, `for_good` allows to be deleted for good
 /// Each step is checked on the filesystem as the steps before it would leave it
 /// Returns the first step that can not run, and why
 pub(crate) fn check<'a>(
     steps: impl IntoIterator<Item = &'a Undo>,
     trash: &Contents,
+    for_good: &ForGood,
 ) -> Result<(), (Undo, Blocked)> {
     let mut disk = Simulated::default();
     for step in steps {
-        disk.run(step, trash)
+        disk.run(step, trash, for_good)
             .map_err(|blocked| (step.clone(), blocked))?;
     }
     Ok(())
@@ -201,12 +280,16 @@ impl Simulated {
     }
 
     /// Checks that `step` can run, as [`Undo::run`] would, then does it
-    fn run(&mut self, step: &Undo, trash: &Contents) -> Result<(), Blocked> {
+    fn run(&mut self, step: &Undo, trash: &Contents, for_good: &ForGood) -> Result<(), Blocked> {
         match step {
             Undo::Trash(p) => {
                 self.there(p)?;
+                if !for_good.allows(p) && !trash::has_trash(p) {
+                    return Err(Blocked::NoTrash(p.clone()));
+                }
                 self.done.push(Done::Gone(p.clone()));
             }
+            Undo::Lost(p) => return Err(Blocked::DeletedForGood(p.clone())),
             Undo::Restore(t) => {
                 if !trash.has(t) {
                     return Err(Blocked::NotInTrash(t.original.clone()));
@@ -240,6 +323,7 @@ impl fmt::Display for Undo {
         match self {
             Undo::Trash(n) => write!(f, "trash {}", shown(n)),
             Undo::Restore(t) => write!(f, "restore {}", shown(&t.original)),
+            Undo::Lost(n) => write!(f, "restore {}", shown(n)),
             Undo::Rename(s, d) => write!(f, "move {} -> {}", shown(s), shown(d)),
         }
     }
@@ -345,7 +429,12 @@ fn remove(path: &Path, removed: &mut bool) -> io::Result<()> {
     let file_type = path.symlink_metadata()?.file_type();
     if file_type.is_dir() {
         for item in fs::read_dir(path)? {
-            remove(&item?.path(), removed)?;
+            // gone already: on a share, macOS removes the `._` file of a file's extended
+            // attributes with it (see `apple_double`)
+            match remove(&item?.path(), removed) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                removed => removed?,
+            }
         }
         // ERROR_DIR_NOT_EMPTY too: a file removed while another program had it open is there
         // until that program lets go of it (on a filesystem that is not NTFS)
@@ -381,6 +470,9 @@ fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
         fs::create_dir(dst)?;
         for item in fs::read_dir(src)? {
             let item = item?;
+            if apple_double(&item.path()) {
+                continue;
+            }
             copy(&item.path(), &dst.join(item.file_name()), moved)?;
         }
     } else if file_type.is_file() {
@@ -396,6 +488,24 @@ fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
         keep_metadata(&meta, dst);
     }
     Ok(())
+}
+
+/// Whether `path` is the `._` file macOS keeps the extended attributes of the file next to it
+/// in (`._a` of `a`), on a volume that can not keep them (an SMB share without streams, FAT),
+/// where a dir lists it: copying the file copies them (`fs::copy` on macOS, as `copyfile`
+/// does), and macOS makes the `._` file again where it has to, so a copy of it would be one
+/// more file on a volume that keeps them
+fn apple_double(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let file = name.as_encoded_bytes().strip_prefix(b"._");
+    cfg!(target_os = "macos")
+        && file.is_some_and(|file| {
+            // SAFETY: what is left of the name after the ASCII `._` is still a whole name
+            let file = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(file) };
+            !file.is_empty() && on_disk(&path.with_file_name(file))
+        })
 }
 
 /// Give `dst`, the copy of what has `meta` (of the link itself, for a link), its times, and a

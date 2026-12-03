@@ -92,6 +92,12 @@ pub enum KoilError {
     /// other changes, like the one that moves away what is at the path now
     #[error("`{}` can not be created before the other changes are applied", shown(.0))]
     NeedsChanges(PathBuf),
+
+    /// An apply would delete a path that has no trash to go to (see
+    /// [`trash::has_trash`](crate::trash::has_trash)), which it was not allowed to delete for
+    /// good, so nothing was applied
+    #[error("`{}` can not go to the trash, as its folder has none", shown(.0))]
+    NoTrash(PathBuf),
 }
 
 /// Why [`Koil::open`](crate::Koil::open) failed, nothing was changed

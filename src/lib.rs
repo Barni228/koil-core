@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 
-use crate::apply::{Blocked, Undo, inside, same_file};
+use crate::apply::{Blocked, ForGood, Undo, inside, same_file};
 use crate::diff::{Diff, Outcome};
 use crate::drives::{drive_name, is_drive_root, is_drives};
 use crate::error::io_error;
@@ -545,6 +545,8 @@ impl Koil {
     /// Then the listing is refreshed, and the changes can be reverted with [`Koil::undo`]
     /// If an action fails, the rest are not run, and every change that was not applied is
     /// forgotten, the ones that were applied can still be undone
+    /// Nothing is deleted for good: a delete where there is no trash fails with
+    /// [`KoilError::NoTrash`] before anything runs (see [`Koil::apply_only`] for doing it)
     pub fn apply(&mut self) -> Result<Report, KoilError> {
         let actions = self.compute_actions();
         self.run_actions(&actions)
@@ -557,13 +559,21 @@ impl Koil {
     /// A change that needs one that is not picked is not applied either (see
     /// [`Change::needs`]): it would fail (a rename onto a path that is still taken), or do
     /// what was not picked (create the new dir it goes into)
+    /// A delete where there is no trash to move it to (see [`Action::deletes_for_good`])
+    /// deletes it for good if its path is in `for_good`, what user said may be (its undo step
+    /// is then [`Undo::Lost`]), else nothing runs ([`KoilError::NoTrash`])
     /// If an action fails, the rest are not run, and stay pending too
-    pub fn apply_only(&mut self, picked: &[Action]) -> Result<Report, KoilError> {
+    pub fn apply_only(
+        &mut self,
+        picked: &[Action],
+        for_good: &[PathBuf],
+    ) -> Result<Report, KoilError> {
         let picked: HashSet<&Action> = picked.iter().collect();
         let actions: Vec<Action> = (self.pick(|a| picked.contains(a)).into_iter())
             .filter_map(|(action, applied)| applied.then_some(action))
             .collect();
-        self.run_keeping(&planner::plan_actions(&actions, on_disk, Path::is_dir))
+        let steps = planner::plan_actions(&actions, on_disk, Path::is_dir);
+        self.run_keeping(&steps, &ForGood::only(for_good))
     }
 
     /// Take the changes in `picked` (actions of [`Koil::changes`]) back, as if user never made
@@ -646,7 +656,7 @@ impl Koil {
     /// can be reverted with [`Koil::undo`], like an apply
     pub fn create_now(&mut self, paths: &[impl AsRef<Path>]) -> Result<Report, KoilError> {
         let actions = self.create_steps(paths)?;
-        self.run_keeping(&actions)
+        self.run_keeping(&actions, &ForGood::only(&[]))
     }
 
     /// What applying copies to `path`, if it does: `path` is written with the ID of a file (or
@@ -691,7 +701,7 @@ impl Koil {
     pub fn undo(&mut self) -> Result<Report, KoilError> {
         self.check_nothing_pending()?;
         let last = self.undo.last().cloned().ok_or(KoilError::NothingToUndo)?;
-        self.undo_only(&[last])
+        self.undo_only(&[last], &[])
     }
 
     /// Every apply (and [`Koil::create_now`]) that can still be reverted, the last one last
@@ -726,14 +736,14 @@ impl Koil {
                         let steps = with.iter().map(|&(Reverse(j), k)| &self.undo[j].steps[k]);
                         UndoableStep {
                             needs: direct.clone(),
-                            blocked: apply::check(steps, &trash).err(),
+                            blocked: apply::check(steps, &trash, &ForGood::Any).err(),
                         }
                     })
                     .collect();
                 Undoable {
                     applied: applied.clone(),
                     needs: direct.clone(),
-                    blocked: apply::check(steps, &trash).err(),
+                    blocked: apply::check(steps, &trash, &ForGood::Any).err(),
                     steps: each,
                 }
             })
@@ -749,8 +759,16 @@ impl Koil {
     /// Nothing is undone if a step can not run, as far as can be told before running them
     /// ([`KoilError::UndoBlocked`]), and if a step fails anyway, the ones not run yet stay, so
     /// they can be undone later
+    /// What a step trashes where there is no trash to move it to (see
+    /// [`Undo::deletes_for_good`]) is deleted for good if it is in `for_good`, what user said
+    /// may be, else nothing is undone ([`Blocked::NoTrash`]); [`Koil::undoable`] does not
+    /// count that as blocked, for a frontend to ask
     /// Fails if there are changes that are not applied, since undo would make them wrong
-    pub fn undo_only(&mut self, picked: &[Applied]) -> Result<Report, KoilError> {
+    pub fn undo_only(
+        &mut self,
+        picked: &[Applied],
+        for_good: &[PathBuf],
+    ) -> Result<Report, KoilError> {
         self.check_nothing_pending()?;
         let picked: HashSet<&Applied> = picked.iter().collect();
         let mut undone: Vec<bool> = self.undo.iter().map(|a| picked.contains(a)).collect();
@@ -761,7 +779,7 @@ impl Koil {
             .filter(|&i| undone[i])
             .map(|i| (i, (0..self.undo[i].steps.len()).collect()))
             .collect();
-        let (ran, result) = self.revert(&order)?;
+        let (ran, result) = self.revert(&order, &ForGood::only(for_good))?;
         let refreshed = self.refresh();
         result?;
         Ok(Report {
@@ -778,9 +796,14 @@ impl Koil {
     /// A step that needs one that is not picked (see [`UndoableStep::needs`]) is not undone
     /// either, nor are those of an apply not in the history anymore
     /// Like [`Koil::undo_only`], nothing is undone if a step can not run
-    /// ([`KoilError::UndoBlocked`]), and if a step fails anyway, the ones not run yet stay
+    /// ([`KoilError::UndoBlocked`]), and if a step fails anyway, the ones not run yet stay,
+    /// and what has no trash to go to is deleted for good only if it is in `for_good`
     /// Fails if there are changes that are not applied, since undo would make them wrong
-    pub fn undo_some(&mut self, picked: &[(Applied, Vec<usize>)]) -> Result<Report, KoilError> {
+    pub fn undo_some(
+        &mut self,
+        picked: &[(Applied, Vec<usize>)],
+        for_good: &[PathBuf],
+    ) -> Result<Report, KoilError> {
         self.check_nothing_pending()?;
         // every step, an apply after another, and where each apply's start
         let starts: Vec<usize> = (self.undo.iter())
@@ -813,7 +836,7 @@ impl Koil {
             })
             .filter(|(_, steps): &(usize, Vec<usize>)| !steps.is_empty())
             .collect();
-        let (ran, result) = self.revert(&order)?;
+        let (ran, result) = self.revert(&order, &ForGood::only(for_good))?;
         let refreshed = self.refresh();
         result?;
         Ok(Report {
@@ -839,7 +862,14 @@ impl Koil {
     /// ([`KoilError::UndoBlocked`]); if a step fails anyway, the steps that did not run stay
     /// in the history, and so do the changes pending now, where the steps that ran moved them
     /// (see [`Diff::after_undo`]), as `pending` is not what is on disk then
-    pub fn unapply(&mut self, applied: &Applied, pending: Pending) -> Result<Report, KoilError> {
+    /// What has no trash to go to is deleted for good only if it is in `for_good`, as
+    /// [`Koil::undo_only`] does
+    pub fn unapply(
+        &mut self,
+        applied: &Applied,
+        pending: Pending,
+        for_good: &[PathBuf],
+    ) -> Result<Report, KoilError> {
         let last = (self.undo.len().checked_sub(1)).filter(|&i| &self.undo[i] == applied);
         let Some(last) = last else {
             return Err(match self.undo.contains(applied) {
@@ -848,7 +878,7 @@ impl Koil {
             });
         };
         let steps = (0..self.undo[last].steps.len()).collect();
-        let (ran, result) = self.revert(&[(last, steps)])?;
+        let (ran, result) = self.revert(&[(last, steps)], &ForGood::only(for_good))?;
         if result.is_ok() {
             self.diff = pending.0;
         } else {
@@ -982,8 +1012,10 @@ impl Koil {
     /// pending, where they moved it (see [`Diff::after_steps`]), even if one failed: what
     /// was made is not new or a copy anymore, and what moved is under the ID of the path it
     /// is at now. Then the open dir is read again, like [`Koil::refresh`] does
-    fn run_keeping(&mut self, steps: &[Action]) -> Result<Report, KoilError> {
-        let result = self.run(steps);
+    fn run_keeping(&mut self, steps: &[Action], for_good: &ForGood) -> Result<Report, KoilError> {
+        // before anything runs, or changes
+        can_delete(steps, for_good)?;
+        let result = self.run(steps, for_good);
         let ran = match &result {
             Err(KoilError::ApplyFailed { done, .. }) => *done,
             _ => steps.len(),
@@ -1019,7 +1051,10 @@ impl Koil {
     }
 
     fn run_actions(&mut self, actions: &[Action]) -> Result<Report, KoilError> {
-        let result = self.run(actions);
+        let for_good = ForGood::only(&[]);
+        // before anything runs, or the changes are forgotten
+        can_delete(actions, &for_good)?;
+        let result = self.run(actions, &for_good);
         // even if some action failed, others changed the filesystem
         let refreshed = self.refresh();
         result?;
@@ -1030,13 +1065,21 @@ impl Koil {
     }
 
     /// Run `actions` in order, and remember the steps that revert them for [`Koil::undo`]
+    /// A delete where there is no trash deletes for good what `for_good` allows (see
+    /// [`can_delete`] for what it does not)
     /// If one fails, the rest are not run, and the ones that ran can still be undone
-    fn run(&mut self, actions: &[Action]) -> Result<(), KoilError> {
+    fn run(&mut self, actions: &[Action], for_good: &ForGood) -> Result<(), KoilError> {
         let mut steps = Vec::new();
         let mut result = Ok(());
         let mut removed = HashSet::new();
         for (i, action) in actions.iter().enumerate() {
-            match action.run() {
+            let ran = match action.deletes_for_good() {
+                Some(path) if for_good.allows(path) => {
+                    apply::delete_for_good(path).map(|()| Some(Undo::Lost(path.to_path_buf())))
+                }
+                _ => action.run(),
+            };
+            match ran {
                 Ok(step) => {
                     steps.extend(step);
                     removed.extend(action.removes().map(Path::to_path_buf));
@@ -1070,6 +1113,7 @@ impl Koil {
     fn revert(
         &mut self,
         order: &[(usize, Vec<usize>)],
+        for_good: &ForGood,
     ) -> Result<(Vec<Undo>, Result<(), KoilError>), KoilError> {
         let steps =
             || (order.iter()).flat_map(|(i, steps)| steps.iter().map(|&k| &self.undo[*i].steps[k]));
@@ -1077,7 +1121,7 @@ impl Koil {
         if total == 0 {
             return Err(KoilError::NothingToUndo);
         }
-        apply::check(steps(), &trash::Contents::default())
+        apply::check(steps(), &trash::Contents::default(), for_good)
             .map_err(|(step, blocked)| KoilError::UndoBlocked { step, blocked })?;
 
         let mut ran = Vec::new();
@@ -1091,7 +1135,11 @@ impl Koil {
                 if let Undo::Trash(path) | Undo::Rename(path, _) = step {
                     removed.insert(path.clone());
                 }
-                if let Err(source) = step.run() {
+                let undone = match step.deletes_for_good() {
+                    Some(path) if for_good.allows(path) => apply::delete_for_good(path),
+                    _ => step.run(),
+                };
+                if let Err(source) = undone {
                     result = Err(KoilError::UndoFailed {
                         step: step.clone(),
                         done: ran.len(),
@@ -1682,6 +1730,19 @@ impl Koil {
 
 fn to_id(index: usize) -> Id {
     Id(index as u64)
+}
+
+/// Fails with [`KoilError::NoTrash`] if one of `actions` deletes what has no trash to go to
+/// (see [`Action::deletes_for_good`]), and `for_good` does not allow it to be deleted for good,
+/// so nothing runs: Windows' shell would delete it for good, and macOS fail on it halfway
+fn can_delete(actions: &[Action], for_good: &ForGood) -> Result<(), KoilError> {
+    let refused = (actions.iter())
+        .filter_map(Action::deletes_for_good)
+        .find(|path| !for_good.allows(path));
+    match refused {
+        Some(path) => Err(KoilError::NoTrash(path.to_path_buf())),
+        None => Ok(()),
+    }
 }
 
 /// Leave out of `picked` every item that needs one that is not picked, also through others,

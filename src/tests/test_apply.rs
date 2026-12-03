@@ -28,10 +28,21 @@ fn temp_koil(temp: &TempDir) -> Koil {
 }
 
 /// Every path inside `root`, relative to it, with the contents of files (`None` for dirs)
+/// But the `._` files macOS keeps a file's extended attributes in, on a volume that can not
+/// keep them (a share, see [`test_share`])
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<String>> {
     fn walk(root: &Path, dir: &Path, result: &mut BTreeMap<PathBuf, Option<String>>) {
         for item in fs::read_dir(dir).unwrap() {
             let path = item.unwrap().path();
+            if cfg!(target_os = "macos")
+                && path
+                    .file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .starts_with(b"._")
+            {
+                continue;
+            }
             let rel = path.strip_prefix(root).unwrap().to_path_buf();
             if path.is_dir() {
                 result.insert(rel, None);
@@ -312,7 +323,7 @@ fn test_undo_older_apply() {
     assert_eq!(vec![(true, vec![]), (true, vec![])], undoable(&koil));
 
     // the first one is undone, and the second one stays
-    assert_eq!(1, koil.undo_only(&history[..1]).unwrap().changes);
+    assert_eq!(1, koil.undo_only(&history[..1], &[]).unwrap().changes);
     assert!(temp.path().join("a").exists());
     assert!(temp.path().join("b2").exists());
     assert_eq!(&history[1..], koil.history());
@@ -343,7 +354,7 @@ fn test_undo_with_newer_apply() {
 
     // so it is not undone without it
     let history = koil.history().to_vec();
-    let result = koil.undo_only(&history[..1]);
+    let result = koil.undo_only(&history[..1], &[]);
     assert!(
         matches!(result, Err(KoilError::NothingToUndo)),
         "{result:?}"
@@ -351,7 +362,7 @@ fn test_undo_with_newer_apply() {
     assert_eq!(history, koil.history());
 
     // and with it, both are, the newest first
-    assert_eq!(2, koil.undo_only(&history[..2]).unwrap().changes);
+    assert_eq!(2, koil.undo_only(&history[..2], &[]).unwrap().changes);
     assert_eq!(&history[2..], koil.history());
     koil.undo().unwrap();
     assert_eq!(before, snapshot(temp.path()));
@@ -378,7 +389,7 @@ fn test_undo_blocked_by_changes_on_disk() {
         undoable[0].blocked.clone().map(|(_, blocked)| blocked)
     );
     let history = koil.history().to_vec();
-    let result = koil.undo_only(&history);
+    let result = koil.undo_only(&history, &[]);
     assert!(
         matches!(result, Err(KoilError::UndoBlocked { blocked: Blocked::Missing(ref p), .. }) if *p == c),
         "{result:?}"
@@ -417,7 +428,7 @@ fn test_undo_one_step() {
     // so one is undone without the other, which its apply keeps
     let a = step_to(&koil, &history[0], "a");
     let picked = [(history[0].clone(), vec![a])];
-    assert_eq!(1, koil.undo_some(&picked).unwrap().changes);
+    assert_eq!(1, koil.undo_some(&picked, &[]).unwrap().changes);
     assert!(temp.path().join("a").exists());
     assert!(temp.path().join("b2").exists());
     let left = koil.history().to_vec();
@@ -426,13 +437,13 @@ fn test_undo_one_step() {
     assert_eq!(vec![history[0].steps[1 - a].clone()], left[0].steps);
 
     // the apply as it was is not in the history anymore, so nothing of it is undone
-    let result = koil.undo_some(&picked);
+    let result = koil.undo_some(&picked, &[]);
     assert!(
         matches!(result, Err(KoilError::NothingToUndo)),
         "{result:?}"
     );
     // a step that is not there is left out
-    let result = koil.undo_some(&[(left[0].clone(), vec![5])]);
+    let result = koil.undo_some(&[(left[0].clone(), vec![5])], &[]);
     assert!(
         matches!(result, Err(KoilError::NothingToUndo)),
         "{result:?}"
@@ -480,7 +491,7 @@ fn test_undo_step_with_the_steps_it_needs() {
     );
 
     // so it is not undone without them
-    let result = koil.undo_some(&[(history[0].clone(), vec![0])]);
+    let result = koil.undo_some(&[(history[0].clone(), vec![0])], &[]);
     assert!(
         matches!(result, Err(KoilError::NothingToUndo)),
         "{result:?}"
@@ -490,7 +501,7 @@ fn test_undo_step_with_the_steps_it_needs() {
     // the newer apply's step alone is, and then the older one needs only the other
     assert_eq!(
         1,
-        koil.undo_some(&[(history[1].clone(), vec![to_b])])
+        koil.undo_some(&[(history[1].clone(), vec![to_b])], &[])
             .unwrap()
             .changes
     );
@@ -508,7 +519,7 @@ fn test_undo_step_with_the_steps_it_needs() {
     // with it, both are undone, the newest first
     let left = koil.history().to_vec();
     let picked = [(left[0].clone(), vec![0]), (left[1].clone(), vec![0])];
-    assert_eq!(2, koil.undo_some(&picked).unwrap().changes);
+    assert_eq!(2, koil.undo_some(&picked, &[]).unwrap().changes);
     assert!(koil.history().is_empty());
     assert_eq!(before, snapshot(temp.path()));
 }
@@ -539,7 +550,7 @@ fn test_undo_step_inside_a_renamed_dir() {
     assert!(undoable[1].steps[0].needs.is_empty());
     let history = koil.history().to_vec();
     let picked = [(history[1].clone(), vec![0]), (history[0].clone(), vec![0])];
-    assert_eq!(2, koil.undo_some(&picked).unwrap().changes);
+    assert_eq!(2, koil.undo_some(&picked, &[]).unwrap().changes);
     assert_eq!(before, snapshot(temp.path()));
 }
 
@@ -787,16 +798,16 @@ fn check_picked(
         .filter(|a| pick(a))
         .collect();
     let (pending, all) = (koil.pending(), actions_left(&koil));
-    koil.apply_only(&picked).unwrap();
+    koil.apply_only(&picked, &[]).unwrap();
     assert_eq!(expected(after), snapshot(temp.path()));
     assert_eq!(sorted(left), actions_left(&koil));
 
     let applied = koil.history().last().unwrap().clone();
-    koil.unapply(&applied, pending).unwrap();
+    koil.unapply(&applied, pending, &[]).unwrap();
     assert_eq!(before, snapshot(temp.path()));
     assert_eq!(all, actions_left(&koil));
     assert!(!koil.history().contains(&applied));
-    koil.apply_only(&picked).unwrap();
+    koil.apply_only(&picked, &[]).unwrap();
     assert_eq!(expected(after), snapshot(temp.path()));
     assert_eq!(sorted(left), actions_left(&koil));
 
@@ -1014,7 +1025,7 @@ fn test_apply_only_keeps_what_failed() {
     fs::write(temp.path().join("new"), "new").unwrap();
     let all: Vec<Action> = koil.changes().into_iter().map(|c| c.action).collect();
     assert!(matches!(
-        koil.apply_only(&all),
+        koil.apply_only(&all, &[]),
         Err(KoilError::ApplyFailed { done: 1, .. })
     ));
     assert!(!temp.path().join("a").exists());
@@ -1045,24 +1056,25 @@ fn test_unapply_last_first() {
     };
 
     let first_pending = kept(&koil);
-    koil.apply_only(&renaming(&koil, "a")).unwrap();
+    koil.apply_only(&renaming(&koil, "a"), &[]).unwrap();
     let first = koil.history().last().unwrap().clone();
     let left = actions_left(&koil);
     assert_eq!(vec![rename("b", "b2")], left);
     let second_pending = kept(&koil);
-    koil.apply_only(&renaming(&koil, "b")).unwrap();
+    koil.apply_only(&renaming(&koil, "b"), &[]).unwrap();
     let second = koil.history().last().unwrap().clone();
     let applied = snapshot(temp.path());
 
-    let result = koil.unapply(&first, pending(&first_pending));
+    let result = koil.unapply(&first, pending(&first_pending), &[]);
     assert!(matches!(result, Err(KoilError::AppliedSince)), "{result:?}");
     assert_eq!(applied, snapshot(temp.path()));
-    koil.unapply(&second, pending(&second_pending)).unwrap();
+    koil.unapply(&second, pending(&second_pending), &[])
+        .unwrap();
     assert_eq!(left, actions_left(&koil));
-    koil.unapply(&first, pending(&first_pending)).unwrap();
+    koil.unapply(&first, pending(&first_pending), &[]).unwrap();
     assert_eq!(before, snapshot(temp.path()));
     assert_eq!(all, actions_left(&koil));
-    let result = koil.unapply(&first, pending(&first_pending));
+    let result = koil.unapply(&first, pending(&first_pending), &[]);
     assert!(
         matches!(result, Err(KoilError::NothingToUndo)),
         "{result:?}"
@@ -1683,4 +1695,210 @@ fn test_retry_never_overwrites() {
     assert_eq!(io::ErrorKind::AlreadyExists, error.kind(), "{error}");
     assert_eq!("a", fs::read_to_string(root.join("a")).unwrap());
     assert_eq!("c", fs::read_to_string(root.join("c")).unwrap());
+}
+
+/// Every change applying would make, as [`Koil::apply_only`] takes them
+fn all_changes(koil: &Koil) -> Vec<Action> {
+    koil.changes().into_iter().map(|c| c.action).collect()
+}
+
+/// Where there is no trash (a network share), a delete is refused before anything runs, and
+/// nothing is forgotten, unless user said it may be deleted for good: Windows' shell would
+/// delete it for good, unasked
+#[test]
+fn test_delete_where_there_is_no_trash() {
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let mut koil = temp_koil(&temp);
+    let root = koil.current_dir().to_path_buf();
+    crate::trash::pretend_no_trash(&root);
+    // `a` deleted, `b` renamed
+    let entries = [with_id(id(&koil, "b"), "c"), keep(&koil, "dir/")];
+    koil.update(&entries).unwrap();
+    let left = actions_left(&koil);
+    let all = all_changes(&koil);
+    let deleting: Vec<&Path> = all.iter().filter_map(Action::deletes_for_good).collect();
+    assert_eq!(vec![root.join("a").as_path()], deleting);
+
+    let result = koil.apply();
+    assert!(
+        matches!(&result, Err(KoilError::NoTrash(p)) if *p == root.join("a")),
+        "{result:?}"
+    );
+    assert_eq!(before, snapshot(temp.path()));
+    assert_eq!(left, actions_left(&koil));
+    // nor when it is said of another path
+    let result = koil.apply_only(&all, &[root.join("b")]);
+    assert!(matches!(result, Err(KoilError::NoTrash(_))), "{result:?}");
+    assert_eq!(before, snapshot(temp.path()));
+    assert_eq!(left, actions_left(&koil));
+    assert!(koil.history().is_empty());
+
+    // nor is it tried, as a step of its own
+    let error = Action::DeleteFile(root.join("a")).run().unwrap_err();
+    assert_eq!(io::ErrorKind::Unsupported, error.kind(), "{error}");
+    assert!(root.join("a").exists());
+}
+
+/// What user says may be deleted for good, where there is no trash, is: its undo step says it
+/// can not come back, and the other steps of its apply can still be undone
+#[test]
+fn test_delete_for_good() {
+    let temp = test_temp_dir();
+    let mut koil = temp_koil(&temp);
+    let root = koil.current_dir().to_path_buf();
+    crate::trash::pretend_no_trash(&root);
+    // `a` and `dir` deleted, `b` renamed
+    koil.update(&[with_id(id(&koil, "b"), "c")]).unwrap();
+    let for_good = [root.join("a"), root.join("dir")];
+    koil.apply_only(&all_changes(&koil), &for_good).unwrap();
+    assert_eq!(tree(&[("c", Some("b"))]), snapshot(temp.path()));
+
+    let applied = koil.history().last().unwrap().clone();
+    assert!(applied.steps.contains(&Undo::Lost(root.join("a"))));
+    assert!(applied.steps.contains(&Undo::Lost(root.join("dir"))));
+    let undoable = koil.undoable().unwrap();
+    assert!(
+        matches!(&undoable[0].blocked, Some((_, Blocked::DeletedForGood(_)))),
+        "{undoable:?}"
+    );
+    let result = koil.undo();
+    assert!(
+        matches!(
+            result,
+            Err(KoilError::UndoBlocked {
+                blocked: Blocked::DeletedForGood(_),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+
+    // the rename alone
+    let k = (applied.steps.iter())
+        .position(|step| matches!(step, Undo::Rename(..)))
+        .unwrap();
+    assert_eq!(None, undoable[0].steps[k].blocked);
+    koil.undo_some(&[(applied, vec![k])], &[]).unwrap();
+    assert_eq!(tree(&[("b", Some("b"))]), snapshot(temp.path()));
+}
+
+/// Undoing a create or a copy trashes what it made, which where there is no trash, is deleted
+/// for good only if user says so (it is not blocked for a frontend, which asks), else nothing
+/// is undone
+#[test]
+fn test_undo_what_was_made_where_there_is_no_trash() {
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let mut koil = temp_koil(&temp);
+    let root = koil.current_dir().to_path_buf();
+    let entries = [
+        keep(&koil, "a"),
+        keep(&koil, "b"),
+        with_id(id(&koil, "b"), "b2"),
+        keep(&koil, "dir/"),
+        without_id("new"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    crate::trash::pretend_no_trash(&root);
+    let applied = koil.history().last().unwrap().clone();
+    let mut deleting: Vec<&Path> = (applied.steps.iter())
+        .filter_map(Undo::deletes_for_good)
+        .collect();
+    deleting.sort();
+    assert_eq!(vec![root.join("b2"), root.join("new")], deleting);
+    assert_eq!(None, koil.undoable().unwrap()[0].blocked);
+
+    let result = koil.undo();
+    assert!(
+        matches!(
+            result,
+            Err(KoilError::UndoBlocked {
+                blocked: Blocked::NoTrash(_),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(root.join("new").exists() && root.join("b2").exists());
+    let for_good: Vec<PathBuf> = deleting.iter().map(|p| p.to_path_buf()).collect();
+    koil.undo_only(&[applied], &for_good).unwrap();
+    assert_eq!(before, snapshot(temp.path()));
+}
+
+/// A dir on a network share (SMB) in the dir `KOIL_TEST_SHARE` names, which CI's Windows makes
+/// on itself (`\\localhost\...`), or one mounted on macOS; `None` if it is not set
+fn share() -> Option<TempDir> {
+    let dir = std::env::var_os("KOIL_TEST_SHARE")?;
+    Some(tempfile::tempdir_in(dir).unwrap())
+}
+
+/// A share has no trash on macOS and Windows, where a delete is refused (Windows' shell would
+/// delete it for good, unasked) unless user says it may be deleted for good; on Linux, the
+/// freedesktop trash makes one at its top dir. What is moved there from another disk, and back,
+/// is as it was
+#[test]
+fn test_share() {
+    let Some(share) = share() else {
+        return;
+    };
+    let no_trash = cfg!(any(target_os = "macos", windows));
+    assert_eq!(!no_trash, crate::trash::has_trash(share.path()));
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let mut koil = temp_koil(&temp);
+
+    // `a` and `dir` moved to the share, and back
+    let (a, dir) = (id(&koil, "a"), id(&koil, "dir"));
+    koil.update(&[keep(&koil, "b")]).unwrap();
+    koil.open(share.path()).unwrap();
+    koil.update(&[with_id(a, "a"), with_id(dir, "dir/")])
+        .unwrap();
+    koil.apply().unwrap();
+    assert_eq!(tree(&[("b", Some("b"))]), snapshot(temp.path()));
+    let mut moved = vec![("a", Some("a"))];
+    moved.extend(DIR);
+    assert_eq!(tree(&moved), snapshot(share.path()));
+    koil.undo().unwrap();
+    assert_eq!(before, snapshot(temp.path()));
+    assert_eq!(tree(&[]), snapshot(share.path()));
+
+    // and deleted there
+    fs::write(share.path().join("gone"), "gone").unwrap();
+    koil.open(share.path()).unwrap();
+    let gone = koil.current_dir().join("gone");
+    koil.update(&[]).unwrap();
+    if !no_trash {
+        koil.apply().unwrap();
+        assert!(!gone.exists());
+        koil.undo().unwrap();
+        assert!(gone.exists());
+        return;
+    }
+    let result = koil.apply();
+    assert!(matches!(result, Err(KoilError::NoTrash(_))), "{result:?}");
+    assert!(gone.exists());
+    koil.apply_only(&all_changes(&koil), std::slice::from_ref(&gone))
+        .unwrap();
+    assert!(!gone.exists());
+    let undoable = koil.undoable().unwrap();
+    assert!(
+        matches!(
+            undoable.last().unwrap().blocked,
+            Some((_, Blocked::DeletedForGood(_)))
+        ),
+        "{undoable:?}"
+    );
+}
+
+/// On Windows only a fixed drive has a recycle bin: a share's path (`\\server\share`) has none,
+/// which is told by the path alone, so a server that does not answer is not waited on
+#[cfg(windows)]
+#[test]
+fn test_no_recycle_bin_on_shares() {
+    use crate::trash::has_trash;
+    assert!(!has_trash(Path::new(r"\\nowhere-koil\share\x")));
+    assert!(!has_trash(Path::new(r"\\?\UNC\nowhere-koil\share\x")));
+    assert!(has_trash(&std::env::temp_dir()));
 }

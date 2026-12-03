@@ -29,8 +29,64 @@ pub struct Trashed {
     stamp: Option<platform::Stamp>,
 }
 
+/// Whether what is at `path` can be moved to the trash: not where its volume has none, like a
+/// network share (SMB, on macOS and Windows) or, on Windows, a removable drive. There, trashing
+/// fails on macOS, and Windows' shell deletes it for good, so [`trash`] refuses it, and koil
+/// deletes it for good only where user says so (the `for_good` of
+/// [`Koil::apply_only`](crate::Koil::apply_only) and the undos). A path that is not there yet is
+/// told by the closest dir it would be in
+/// macOS asks `NSFileManager` for the trash of its volume, Windows goes by its drive's type
+/// (only a fixed one has a recycle bin); the freedesktop trash (Linux) has one on every volume,
+/// or fails to trash without deleting anything, and so does the web's
+pub fn has_trash(path: &Path) -> bool {
+    #[cfg(test)]
+    if no_trash_here(path) {
+        return false;
+    }
+    platform::has_trash(path)
+}
+
+/// The dirs the tests pretend have no trash (see [`pretend_no_trash`])
+#[cfg(test)]
+static NO_TRASH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Have [`has_trash`] say there is no trash in `dir`, as on a network share, for the tests
+#[cfg(test)]
+pub(crate) fn pretend_no_trash(dir: &Path) {
+    NO_TRASH.lock().unwrap().push(dir.to_path_buf());
+}
+
+#[cfg(test)]
+fn no_trash_here(path: &Path) -> bool {
+    (NO_TRASH.lock().unwrap().iter()).any(|dir| path.starts_with(dir))
+}
+
+/// What [`trash`] fails with where there is no trash (see [`has_trash`])
+pub(crate) fn no_trash(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "`{}` can not go to the trash, as its folder has none",
+            shown(path)
+        ),
+    )
+}
+
+/// The closest of `path` and the dirs it is in that is there, which tells where it would be
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn closest_there(path: &Path) -> &Path {
+    (path.ancestors())
+        .find(|p| !p.as_os_str().is_empty() && on_disk(p))
+        .unwrap_or(path)
+}
+
 /// Move `path` to the trash
+/// Refused where there is none (see [`has_trash`]), before anything is tried: Windows' shell
+/// would delete it for good
 pub fn trash(path: &Path) -> io::Result<Trashed> {
+    if !has_trash(path) {
+        return Err(no_trash(path));
+    }
     let (id, stamp) = platform::trash(path)?;
     Ok(Trashed {
         original: path.to_path_buf(),
@@ -61,16 +117,39 @@ fn not_in_trash(trashed: &Trashed) -> io::Error {
 // so on macOS it is trashed with `NSFileManager`, which returns the path inside the trash
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{Trashed, not_in_trash};
+    use super::{Trashed, closest_there, not_in_trash};
     use crate::on_disk;
     use crate::sync::FileKey;
-    use objc2_foundation::{NSFileManager, NSURL};
+    use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL};
     use std::path::{Path, PathBuf};
     use std::{fs, io};
 
     /// The key of the item in the trash (see [`FileKey`]), which moving it there keeps: a
     /// file trashed later with the same name, once the trash is emptied, has another
     pub(crate) type Stamp = FileKey;
+
+    /// Whether the volume of `path` has a trash: `NSFileManager` finds the one for it, or
+    /// says the feature is not supported (an SMB share has none)
+    /// A dir's URL ends with a `/`, as a share's mount point without it is taken for a file in
+    /// the dir it is in, on another volume
+    pub fn has_trash(path: &Path) -> bool {
+        let there = closest_there(path);
+        let url = match there.is_dir() {
+            true => NSURL::from_directory_path(there),
+            false => NSURL::from_file_path(there),
+        };
+        let Some(url) = url else {
+            return true;
+        };
+        NSFileManager::defaultManager()
+            .URLForDirectory_inDomain_appropriateForURL_create_error(
+                NSSearchPathDirectory::TrashDirectory,
+                NSSearchPathDomainMask::UserDomainMask,
+                Some(&url),
+                false,
+            )
+            .is_ok()
+    }
 
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid path");
@@ -125,6 +204,11 @@ mod platform {
 
     pub(crate) use home::Stamp;
 
+    /// Every path has the home trash, which takes what goes there across file systems
+    pub fn has_trash(_path: &Path) -> bool {
+        true
+    }
+
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         let (id, stamp) = home::trash(&home::dir()?, path)?;
         Ok((id, Some(stamp)))
@@ -178,6 +262,43 @@ mod platform {
     /// When the item was trashed ([`TrashItem::time_deleted`]): one trashed later at its `id`
     /// (the freedesktop trash names its info file after the item) was trashed at another time
     pub(crate) type Stamp = i64;
+
+    /// Whether the drive of `path` has a recycle bin: only a fixed one does, not a network
+    /// share (a mapped drive, or `\\server\share`), a removable drive, a CD or a RAM disk,
+    /// where Windows' shell deletes for good what it is asked to recycle
+    /// The drive is the volume `path` is on (a volume mounted in a dir of another counts);
+    /// a share is told by its path alone, so one that does not answer is not waited on
+    #[cfg(windows)]
+    pub fn has_trash(path: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+        const DRIVE_FIXED: u32 = 3;
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                // `\\server\share`, `\\?\UNC\server\share`, or a device
+                _ => return false,
+            },
+            // relative: on the current dir's drive
+            _ => return std::env::current_dir().is_ok_and(|dir| has_trash(&dir.join(path))),
+        }
+        let wide: Vec<u16> = (super::closest_there(path).as_os_str().encode_wide())
+            .chain([0])
+            .collect();
+        let mut root = [0u16; 1024];
+        // SAFETY: `wide` ends with a 0, and `root` is as long as said
+        let found = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), 1024) };
+        // SAFETY: `GetVolumePathNameW` ended `root` with a 0
+        found != 0 && unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED
+    }
+
+    /// The freedesktop trash has one on every volume (the home trash, or one at its top
+    /// dir), and fails without deleting anything where it can not make it
+    #[cfg(not(windows))]
+    pub fn has_trash(_path: &Path) -> bool {
+        true
+    }
 
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         // before it is trashed, while its parent can still be canonicalized the same way
