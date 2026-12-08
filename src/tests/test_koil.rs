@@ -2787,7 +2787,15 @@ fn completion_temp_dir() -> tempfile::TempDir {
 /// What `location` completes to, without the drives a letter alone also completes to on
 /// Windows (see `test_complete_drives`)
 fn completed(koil: &Koil, settings: &Settings, location: &str) -> (usize, Vec<String>) {
-    let completion = koil.complete(location, settings);
+    without_drives(koil.complete(location, settings))
+}
+
+/// What `location` completes to with the files too (see `completed`)
+fn completed_with_files(koil: &Koil, location: &str) -> (usize, Vec<String>) {
+    without_drives(koil.complete_with_files(location, &Settings::default()))
+}
+
+fn without_drives(completion: Completion) -> (usize, Vec<String>) {
     let drive = |name: &String| name.len() == 3 && name.ends_with(":/");
     let names = completion.names.into_iter().filter(|n| !drive(n)).collect();
     (completion.start, names)
@@ -2875,6 +2883,39 @@ fn test_complete() {
     assert_eq!(none, complete(r#""my dir/s""#));
     // a pattern in the part is a name no dir starts with
     assert_eq!(completion(4, &[]), complete("src/*"));
+}
+
+#[test]
+fn test_complete_files() {
+    let temp = completion_temp_dir();
+    fs::write(temp.path().join("src/main.rs"), "").unwrap();
+    fs::write(temp.path().join(".env"), "").unwrap();
+    let koil = temp_koil(&temp, Settings::default(), "");
+    let complete = |location| completed_with_files(&koil, location);
+
+    // the files too, without a `/`, in order with the dirs
+    assert_eq!(
+        completion(0, &["script", "src/", "src-old/"]),
+        complete("s")
+    );
+    assert_eq!(completion(0, &["script"]), complete("scr"));
+    assert_eq!(completion(4, &["main.rs"]), complete("src/"));
+    assert_eq!(completion(4, &["main.rs"]), complete("src/ma"));
+    // as the dirs are: in order if none starts with the part, hidden ones after a `.`
+    assert_eq!(completion(4, &["main.rs"]), complete("src/mrs"));
+    assert_eq!(completion(0, &["../", ".config/", ".env"]), complete("."));
+    // but complete has only the dirs
+    assert_eq!(
+        completion(0, &[]),
+        completed(&koil, &Settings::default(), "scr")
+    );
+
+    // not a file that is new in the diff, which is not there to open
+    let koil = update_test_dir(&["new/inner/", "newer/file", "newest"]).unwrap();
+    assert_eq!(
+        completion(0, &["new/", "newer/"]),
+        completed_with_files(&koil, "ne")
+    );
 }
 
 #[cfg(not(windows))]

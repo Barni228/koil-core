@@ -6,7 +6,7 @@ use crate::drives::{
 };
 use crate::pattern::walker;
 use crate::{Koil, Pattern, Settings, is_hidden, on_disk};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -365,6 +365,19 @@ impl Koil {
     /// `/` before it that is a letter, or a letter and a `:`, is also the start of a drive's,
     /// wherever it is written (`t` gives `T:/`, as well as the dirs that start with `t`)
     pub fn complete(&self, location: &str, settings: &Settings) -> Completion {
+        self.completion(location, settings, false)
+    }
+
+    /// Like [`Koil::complete`], but with the files in the dir too, without a `/` (the dirs
+    /// keep theirs), in order of their names with the dirs: for a frontend's command that
+    /// opens a file as well as a dir (vim's `:e`). Only the files on disk, as one that is new
+    /// in the diff is not there to open until it is applied
+    pub fn complete_with_files(&self, location: &str, settings: &Settings) -> Completion {
+        self.completion(location, settings, true)
+    }
+
+    /// [`Koil::complete`], with the files too if `files` (see [`Koil::complete_with_files`])
+    fn completion(&self, location: &str, settings: &Settings, files: bool) -> Completion {
         let mut read = read_quoted(location, 0);
         let home = expand_tilde(location, &mut read);
         // the home dir is read in place of the `~`, so it has no `/` of its own
@@ -395,13 +408,13 @@ impl Koil {
         let part = read_text(&read[slash.map_or(0, |i| i + 1)..]);
 
         let show_hidden = settings.show_hidden || part.starts_with('.');
-        let mut dirs = self.dirs_in(&dir, show_hidden, settings.respect_gitignore);
+        let mut entries = self.names_in(&dir, show_hidden, settings.respect_gitignore, files);
         if !part.is_empty() && "..".starts_with(&part) {
-            dirs.insert("..".to_string());
+            entries.insert("..".to_string(), true);
         }
         // a letter alone (or with a `:`) can be a drive's, wherever it is written
         if slash.is_none() && starts_drive(&part) {
-            dirs.extend(drive_names());
+            entries.extend(drive_names().map(|name| (name, true)));
         }
         // smart case, like vim's `smartcase`: case is ignored unless the part has an uppercase
         // letter
@@ -411,11 +424,16 @@ impl Koil {
             false => name.to_string(),
         };
         let wanted = as_matched(&part);
-        let matched: Vec<(String, &String)> = dirs.iter().map(|n| (as_matched(n), n)).collect();
+        let matched: Vec<(String, &String, bool)> = (entries.iter())
+            .map(|(n, &is_dir)| (as_matched(n), n, is_dir))
+            .collect();
         let names_where = |matches: fn(&str, &str) -> bool| -> Vec<String> {
             (matched.iter())
-                .filter(|(m, _)| matches(m, &wanted))
-                .map(|(_, n)| format!("{n}/"))
+                .filter(|(m, _, _)| matches(m, &wanted))
+                .map(|(_, n, is_dir)| match is_dir {
+                    true => format!("{n}/"),
+                    false => n.to_string(),
+                })
                 .collect()
         };
         // the names that start with the part, or if none does, like zsh's fuzzy `r:|?=**`
@@ -432,21 +450,32 @@ impl Koil {
         }
     }
 
-    /// The names of the dirs in `dir` (see [`Koil::complete`]): on disk (also links to dirs),
-    /// without hidden ones unless `show_hidden`, and without ignored ones if `gitignore`, and
-    /// the ones that are new in the diff
-    fn dirs_in(&self, dir: &Path, show_hidden: bool, gitignore: bool) -> BTreeSet<String> {
+    /// The names of the dirs in `dir` (see [`Koil::complete`]), and with `files` of the files,
+    /// each with whether it is a dir: on disk (also links to them), without hidden ones unless
+    /// `show_hidden`, and without ignored ones if `gitignore`, and the dirs that are new in the
+    /// diff
+    fn names_in(
+        &self,
+        dir: &Path,
+        show_hidden: bool,
+        gitignore: bool,
+        files: bool,
+    ) -> BTreeMap<String, bool> {
         // what is in them can not be new
         if is_drives(dir) {
-            return drive_names().collect();
+            return drive_names().map(|name| (name, true)).collect();
         }
         let walk = walker(dir, show_hidden, gitignore)
             .max_depth(Some(1))
             .build();
-        let dirs = walk.flatten().filter(|item| item.depth() == 1);
-        let dirs = dirs.filter(|item| item.path().is_dir());
-        let mut names: BTreeSet<String> = dirs
-            .filter_map(|item| item.file_name().to_str().map(String::from))
+        let items = walk.flatten().filter(|item| item.depth() == 1);
+        let mut names: BTreeMap<String, bool> = items
+            .filter_map(|item| {
+                let is_dir = item.path().is_dir();
+                let shown = is_dir || files && item.path().is_file();
+                let name = item.file_name().to_str().filter(|_| shown)?;
+                Some((name.to_string(), is_dir))
+            })
             .collect();
         let afters = self.diff.with_id.values().flat_map(|(_, afters)| afters);
         for path in self.diff.without_id.keys().chain(afters) {
@@ -463,7 +492,7 @@ impl Koil {
             let path = dir.join(name);
             let new = !on_disk(&path) && self.diff.creates_dir(&path);
             if new && (show_hidden || !is_hidden(name)) {
-                names.insert(name.to_string());
+                names.insert(name.to_string(), true);
             }
         }
         names
