@@ -70,11 +70,16 @@ fn open_with(dir: &Path, sort: Sort) -> Koil {
 
 /// The names of the listing, with `/` after a dir's
 fn names(koil: &Koil) -> Vec<String> {
+    names_of(koil.listing())
+}
+
+/// The names of `entries`, with `/` after a dir's
+fn names_of(entries: Vec<Entry>) -> Vec<String> {
     let name = |e: Entry| {
         let slash = if e.is_dir { "/" } else { "" };
         format!("{}{slash}", e.name.display())
     };
-    koil.listing().into_iter().map(name).collect()
+    entries.into_iter().map(name).collect()
 }
 
 #[test]
@@ -372,6 +377,52 @@ fn test_compare_is_listing_order() {
             assert_eq!(listing, sorted, "{sort:?}");
         }
     }
+}
+
+/// A frontend that counts what is inside the dirs gives their sizes, and those it did not
+/// count are sorted as without them
+#[test]
+fn test_listing_with_dir_sizes() {
+    let (_tmp, root) = setup();
+    for name in ["full", "other"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    fs::write(root.join("full/1"), "").unwrap();
+    let dir_size = |dir: &Path| match dir.file_name()?.to_str()? {
+        "small" => Some(7),
+        "full" => Some(3),
+        _ => None,
+    };
+    let check = |koil: &Koil, expected: Vec<&str>| {
+        let listing = koil.listing_with(dir_size);
+        assert_eq!(expected, names_of(listing.clone()));
+        let mut sorted = listing.clone();
+        sorted.reverse();
+        sorted.sort_by(|a, b| koil.compare_with(a, b, dir_size));
+        assert_eq!(listing, sorted);
+    };
+    let koil = open_sorted(&root, SortBy::Size, false);
+    let files = ["A.rs", "a10.txt", "b.txt", "c"];
+    // `big` has more entries than `other`
+    let dirs = ["small/", "full/", "big/", "other/"];
+    check(&koil, [dirs, files].concat());
+    // among the files, where `full` is as big as `b.txt`, and goes after it
+    let mut mixed = vec![
+        "A.rs", "small/", "a10.txt", "b.txt", "full/", "c", "big/", "other/",
+    ];
+    check(&open_mixed(&root, SortBy::Size, false), mixed.clone());
+    mixed.reverse();
+    check(&open_mixed(&root, SortBy::Size, true), mixed);
+    // new entries have no size, and sorted by anything else, nothing asks for one
+    let mut koil = open_mixed(&root, SortBy::Size, false);
+    let mut entries = koil.listing();
+    entries.extend([without_id("small/new"), without_id("z/"), without_id("m")]);
+    koil.update(&entries).unwrap();
+    let listing = names_of(koil.listing_with(dir_size));
+    assert_eq!(["m", "z/"], listing[8..]);
+    let koil = open_sorted(&root, SortBy::Name, false);
+    let asked = |_: &Path| -> Option<u64> { panic!("asked for a size") };
+    assert_eq!(koil.listing(), koil.listing_with(asked));
 }
 
 #[test]

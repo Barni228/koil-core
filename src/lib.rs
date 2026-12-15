@@ -35,6 +35,7 @@ pub use error::{
 };
 pub use location::{Completion, Location};
 pub use pattern::{Limits, Pattern};
+use sort::OnDisk;
 pub use sort::{Metadata, Sort, SortBy, disk_size};
 pub use sync::{Conflict, ConflictKind, Edit, Synced, Watched};
 
@@ -405,6 +406,16 @@ impl Koil {
     /// says (see [`Sort`])
     /// It never has `..`, which a frontend opens some other way
     pub fn listing(&self) -> Vec<Entry> {
+        self.listing_with(|_| None)
+    }
+
+    /// [`Koil::listing`], but sorted by size (or size on disk, see [`SortBy`]), a dir goes by
+    /// what `dir_size` gives for its path, as koil does not count what is inside one: with
+    /// [`Sort::dirs_first`] among the dirs, else among the files too. Where that is `None` (a
+    /// frontend has not counted it yet), it goes after those that have a size, by how many
+    /// entries it has, as all of them do in [`Koil::listing`]
+    /// It is asked for each dir once, and only when the listing is sorted by a size
+    pub fn listing_with(&self, dir_size: impl Fn(&Path) -> Option<u64>) -> Vec<Entry> {
         let view = self.view();
         let in_view = |index: usize, path: &Path| view.contains(path, self.is_dir_at(index));
         // a drive is a dir, even with no disk in it
@@ -449,14 +460,13 @@ impl Koil {
         entries.extend(new);
 
         // what is on disk is read once per entry, not once per comparison
-        let mut sorted: Vec<(Entry, Option<Metadata>)> = (entries.into_iter())
+        let mut sorted: Vec<(Entry, OnDisk)> = (entries.into_iter())
             .map(|entry| {
-                let meta = self.sort_metadata(&entry);
-                (entry, meta)
+                let disk = self.on_disk_of(&entry, &dir_size);
+                (entry, disk)
             })
             .collect();
-        sorted
-            .sort_by(|(a, a_meta), (b, b_meta)| self.order(a, a_meta.as_ref(), b, b_meta.as_ref()));
+        sorted.sort_by(|(a, a_disk), (b, b_disk)| self.order(a, a_disk, b, b_disk));
         sorted.into_iter().map(|(entry, _)| entry).collect()
     }
 

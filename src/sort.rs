@@ -20,8 +20,8 @@ pub struct Sort {
     /// The other way round: from Z to A, smallest first, oldest first
     pub reverse: bool,
     /// Dirs before files (the default), else sorted together, like `1/`, `2.txt`, `3/`
-    /// By [`SortBy::Size`] or [`SortBy::Disk`], a dir's size is not known (only how many
-    /// entries it has), so then they go after the files
+    /// By [`SortBy::Size`] or [`SortBy::Disk`], the dirs whose sizes are not known (only how
+    /// many entries they have, see [`Koil::listing_with`]) go after the files
     pub dirs_first: bool,
 }
 
@@ -47,10 +47,11 @@ pub enum SortBy {
     Natural,
     /// By extension (after the last `.`, ignoring case), names without one first
     Extension,
-    /// Biggest first: a file by its size, a dir by how many entries it has
+    /// Biggest first: a file by its size, and a dir by its own if a frontend gives it (see
+    /// [`Koil::listing_with`]), or else, after those, by how many entries it has
     Size,
-    /// Biggest first by the space it takes on disk (see [`disk_size`]): a file by its own, a dir
-    /// by how many entries it has, as [`SortBy::Size`]
+    /// Biggest first by the space it takes on disk (see [`disk_size`]), a dir as by
+    /// [`SortBy::Size`]
     /// On Windows it is much slower to read, as every file is opened
     Disk,
     /// Last modified first
@@ -68,7 +69,8 @@ impl SortBy {
     }
 
     /// How `a` (with `a_meta`) and `b` (with `b_meta`) compare by this alone, in its own
-    /// direction (biggest or newest first), what is not known last
+    /// direction (newest first), what is not known last, and by a size, how the dirs whose
+    /// sizes are the same, or not known, do (see [`OnDisk::size`])
     fn compare(
         self,
         a: &Entry,
@@ -79,9 +81,7 @@ impl SortBy {
         let key = |meta: Option<&Metadata>| {
             let meta = meta?;
             match self {
-                SortBy::Size | SortBy::Disk if meta.is_dir => meta.entries.map(u128::from),
-                SortBy::Size => Some(u128::from(meta.size)),
-                SortBy::Disk => meta.disk_size.map(u128::from),
+                SortBy::Size | SortBy::Disk => meta.entries.map(u128::from),
                 SortBy::Modified => since_epoch(meta.modified),
                 SortBy::Created => since_epoch(meta.created),
                 SortBy::Accessed => since_epoch(meta.accessed),
@@ -96,7 +96,7 @@ impl SortBy {
             SortBy::Name => a.name.cmp(&b.name),
             SortBy::Natural => natural_order(&a.name.to_string_lossy(), &b.name.to_string_lossy()),
             SortBy::Extension => extension(a).cmp(&extension(b)),
-            // the bigger or newer first, and `None` last
+            // the one with more entries, or the newer first, and `None` last
             _ => key(b_meta).cmp(&key(a_meta)),
         }
     }
@@ -236,12 +236,33 @@ pub fn disk_size(_path: &Path, _meta: &fs::Metadata) -> Option<u64> {
     None
 }
 
+/// What is on disk that the listing sorts an entry by (see [`Koil::on_disk_of`]), which is
+/// read once per entry, not once per comparison
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OnDisk {
+    /// `None` if the entry is new, or the listing is sorted by its name
+    meta: Option<Metadata>,
+    /// Only by [`SortBy::Size`] or [`SortBy::Disk`]: a file's own, or a dir's if a frontend
+    /// gives it
+    size: Option<u64>,
+}
+
 impl Koil {
     /// Where [`Koil::listing`] lists `a` against `b` (see [`Sort`]), so a frontend can put an
     /// entry where the listing would have it, like one that [`Koil::sync`] adds
     pub fn compare(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
-        let (a_meta, b_meta) = (self.sort_metadata(a), self.sort_metadata(b));
-        self.order(a, a_meta.as_ref(), b, b_meta.as_ref())
+        self.compare_with(a, b, |_| None)
+    }
+
+    /// [`Koil::compare`], but in the order of [`Koil::listing_with`] with `dir_size`
+    pub fn compare_with(
+        &self,
+        a: &Entry,
+        b: &Entry,
+        dir_size: impl Fn(&Path) -> Option<u64>,
+    ) -> std::cmp::Ordering {
+        let [a_disk, b_disk] = [a, b].map(|entry| self.on_disk_of(entry, &dir_size));
+        self.order(a, &a_disk, b, &b_disk)
     }
 
     /// What is on disk at the path of `id` (of a link itself, for a link): as koil read it
@@ -256,23 +277,36 @@ impl Koil {
         }
     }
 
-    /// What [`Koil::listing`] is sorted by on disk for `entry`, `None` if it is new, or the
-    /// listing is sorted by its name
-    pub(crate) fn sort_metadata(&self, entry: &Entry) -> Option<Metadata> {
-        match self.settings.sort.by.reads_metadata() {
-            true => self.metadata(entry.id?),
-            false => None,
-        }
+    /// What [`Koil::listing_with`] sorts `entry` by on disk, where `dir_size` gives a dir's
+    /// size, if it is known
+    pub(crate) fn on_disk_of(
+        &self,
+        entry: &Entry,
+        dir_size: impl Fn(&Path) -> Option<u64>,
+    ) -> OnDisk {
+        let by = self.settings.sort.by;
+        let Some(id) = entry.id.filter(|_| by.reads_metadata()) else {
+            return OnDisk::default();
+        };
+        let meta = self.metadata(id);
+        let is_dir = meta.map_or(entry.is_dir, |meta| meta.is_dir);
+        let size = match by {
+            SortBy::Size | SortBy::Disk if is_dir => self.path_of(id).and_then(dir_size),
+            SortBy::Size => meta.map(|meta| meta.size),
+            SortBy::Disk => meta.and_then(|meta| meta.disk_size),
+            _ => None,
+        };
+        OnDisk { meta, size }
     }
 
-    /// See [`Koil::compare`], where `a_meta` and `b_meta` are what [`Koil::sort_metadata`]
+    /// See [`Koil::compare_with`], where `a_disk` and `b_disk` are what [`Koil::on_disk_of`]
     /// gives for `a` and `b`
     pub(crate) fn order(
         &self,
         a: &Entry,
-        a_meta: Option<&Metadata>,
+        a_disk: &OnDisk,
         b: &Entry,
-        b_meta: Option<&Metadata>,
+        b_disk: &OnDisk,
     ) -> std::cmp::Ordering {
         let Sort {
             by,
@@ -284,13 +318,16 @@ impl Koil {
             Some(_) => 1,
             None => 2,
         };
-        // a dir's size is how many entries it has, which does not compare to a file's, so
-        // sorted with the files, the dirs go after them (new entries are sorted by name)
-        let sized = matches!(by, SortBy::Size | SortBy::Disk) && !dirs_first;
+        // how many entries a dir has does not compare to a file's size, so sorted with the
+        // files, the dirs whose sizes are not known go after them (new entries are sorted by
+        // name)
+        let sized = matches!(by, SortBy::Size | SortBy::Disk);
         let kind = |e: &Entry| sized && e.is_dir && e.id.is_some();
         group(a).cmp(&group(b)).then_with(|| {
-            let order = (kind(a).cmp(&kind(b)))
-                .then_with(|| by.compare(a, a_meta, b, b_meta))
+            // the biggest first, and what is not known (or not sorted by) last
+            let order = (b_disk.size.cmp(&a_disk.size))
+                .then_with(|| kind(a).cmp(&kind(b)))
+                .then_with(|| by.compare(a, a_disk.meta.as_ref(), b, b_disk.meta.as_ref()))
                 .then_with(|| a.name.cmp(&b.name));
             match reverse {
                 true => order.reverse(),
