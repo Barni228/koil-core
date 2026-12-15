@@ -1978,7 +1978,7 @@ fn test_messages() {
         requested: dir.join("a/b"),
         opened: dir.join("a"),
     };
-    let said = "`<a/b>` is not a directory, opened `<a>` instead";
+    let said = "`<a/b>` isn't a directory, opened `<a>` instead";
     assert_eq!(said, opened.message(|path| show(&with_slashes(path))));
 
     // it says all there is to say, so a frontend that adds what caused it does not say it twice

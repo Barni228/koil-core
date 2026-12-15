@@ -160,7 +160,7 @@ mod platform {
             .map_err(|err| io::Error::other(err.localizedDescription().to_string()))?;
         let in_trash = in_trash
             .and_then(|url| url.to_file_path())
-            .ok_or_else(|| io::Error::other("The trash did not say where it put the item"))?;
+            .ok_or_else(|| io::Error::other("The trash didn't say where it put the item"))?;
         let stamp = FileKey::at(&in_trash);
         Ok((in_trash, stamp))
     }

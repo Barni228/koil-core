@@ -49,7 +49,7 @@ impl Warning {
     pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
         match self {
             Warning::DirNotFound { requested, opened } => format!(
-                "`{}` is not a directory, opened `{}` instead",
+                "`{}` isn't a directory, opened `{}` instead",
                 show(requested),
                 show(opened)
             ),
@@ -137,14 +137,14 @@ impl KoilError {
                 "Failed to {}, {done} of {total} changes were undone",
                 step.message(show)
             ),
-            KoilError::PendingChanges => "Some changes are not applied yet, apply them or remove \
+            KoilError::PendingChanges => "Some changes aren't applied yet, apply them or remove \
                                           them from the listing first"
                 .to_string(),
             KoilError::NothingToUndo => "Nothing to undo".to_string(),
             KoilError::AppliedSince => {
                 "Something was applied after it, undo that first".to_string()
             }
-            KoilError::NotNew(p) => format!("`{}` is not new", show(p)),
+            KoilError::NotNew(p) => format!("`{}` isn't new", show(p)),
             KoilError::NeedsChanges(p) => format!(
                 "`{}` can't be created before the other changes are applied",
                 show(p)
@@ -200,15 +200,15 @@ impl OpenError {
     pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
         match self {
             OpenError::Io(_) => "Can't read the dir".to_string(),
-            OpenError::NotFound(p) => format!("`{}` does not exist", show(p)),
+            OpenError::NotFound(p) => format!("`{}` doesn't exist", show(p)),
             OpenError::NotADirectory(p) => format!("`{}` is a file, not a directory", show(p)),
             OpenError::PatternInDrives(pattern) => {
                 format!("A pattern can't search the drives, start it with one, like `C:/{pattern}`")
             }
             OpenError::InvalidGlob { glob, .. } => {
-                format!("`{glob}` is not a valid glob pattern")
+                format!("`{glob}` isn't a valid glob pattern")
             }
-            OpenError::InvalidRegex { regex, .. } => format!("`{regex}` is not a valid regex"),
+            OpenError::InvalidRegex { regex, .. } => format!("`{regex}` isn't a valid regex"),
             OpenError::OverLimit(error) => error.to_string(),
         }
     }
@@ -237,11 +237,11 @@ fn posix_message(name: &str) -> String {
         "xdigit" => "0-9a-fA-F",
         _ => {
             return format!(
-                "POSIX classes are not supported, write the characters of `[[:{name}:]]` instead"
+                "POSIX classes aren't supported, write the characters of `[[:{name}:]]` instead"
             );
         }
     };
-    format!("POSIX classes are not supported, write `[{range}]` instead of `[[:{name}:]]`")
+    format!("POSIX classes aren't supported, write `[{range}]` instead of `[[:{name}:]]`")
 }
 
 /// Why [`Koil::update_and_open`](crate::Koil::update_and_open) failed, nothing was changed
@@ -359,15 +359,15 @@ impl EntryErrorKind {
     /// [`EntryErrorKind::NotADrive`]) stays so: shown relative, an absolute one would look fine
     pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
         match self {
-            EntryErrorKind::UnknownId(id) => format!("ID `{id}` is not recognized"),
+            EntryErrorKind::UnknownId(id) => format!("ID `{id}` isn't recognized"),
             EntryErrorKind::InvalidName(p) => format!(
-                "`{}` is not a valid name, it can't be empty, absolute, or contain `.` or `..`",
+                "`{}` isn't a valid name, it can't be empty, absolute, or contain `.` or `..`",
                 shown(p)
             ),
             EntryErrorKind::Duplicate { path, .. } => {
                 format!("`{}` appears more than once", show(path))
             }
-            EntryErrorKind::NotADirectory(p) => format!("`{}` is not a directory", show(p)),
+            EntryErrorKind::NotADirectory(p) => format!("`{}` isn't a directory", show(p)),
             EntryErrorKind::IntoDeleted(p) => {
                 format!("`{}` is deleted, so nothing can go into it", show(p))
             }
@@ -389,7 +389,7 @@ impl EntryErrorKind {
                 show(p)
             ),
             EntryErrorKind::NotADrive(p) => format!(
-                "`{}` is not a drive, and only the drives can be here",
+                "`{}` isn't a drive, and only the drives can be here",
                 shown(p)
             ),
         }
@@ -419,7 +419,7 @@ pub enum EntryWarningKind {
     #[error("`{name}` is a reserved name on Windows")]
     WindowsReservedName { name: String },
 
-    #[error("`{name}` has emoji, which some programs and terminals do not show well")]
+    #[error("`{name}` has emoji, which some programs and terminals don't show well")]
     Emoji { name: String },
 
     /// An invisible character, or one that looks like a different one, like a no-break space
@@ -438,7 +438,7 @@ pub enum EntryWarningKind {
     #[error("`{name}` starts with `-`, so commands can read it as an option")]
     LeadingDash { name: String },
 
-    #[error("`{name}` is not valid UTF-8")]
+    #[error("`{name}` isn't valid UTF-8")]
     NotUtf8 { name: String },
 }
 

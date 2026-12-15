@@ -499,7 +499,7 @@ fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
         // a named pipe, a socket or a device: reading a pipe would wait forever
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("`{}` is not a file, a dir or a link", shown(src)),
+            format!("`{}` isn't a file, a dir or a link", shown(src)),
         ));
     }
     if moved {
