@@ -1608,6 +1608,65 @@ fn test_drives() {
     assert!(koil.shows_drives());
 }
 
+/// A share's verbatim path as users write it, unless it needs the `\\?\`
+#[cfg(windows)]
+#[test]
+fn test_plain_unc() {
+    let plain = |path: &str| crate::location::plain_unc(Path::new(path));
+    let some = |path: &str| Some(PathBuf::from(path));
+    assert_eq!(
+        plain(r"\\?\UNC\nas\media\films"),
+        some(r"\\nas\media\films")
+    );
+    assert_eq!(
+        plain(r"\\?\UNC\nas\media\my films\a.mkv"),
+        some(r"\\nas\media\my films\a.mkv")
+    );
+    assert_eq!(plain(r"\\?\UNC\nas\media"), some(r"\\nas\media"));
+    assert_eq!(plain(r"\\?\UNC\nas\media\"), some(r"\\nas\media"));
+    // not a share's, or not verbatim (dunce's, a drive's, is left to it)
+    assert_eq!(plain(r"\\?\C:\x"), None);
+    assert_eq!(plain(r"\\nas\media\x"), None);
+    assert_eq!(plain(r"C:\x"), None);
+    // names Windows reads otherwise without it
+    assert_eq!(plain(r"\\?\UNC\nas\media\dot."), None);
+    assert_eq!(plain(r"\\?\UNC\nas\media\space \x"), None);
+    assert_eq!(plain(r"\\?\UNC\nas\media\con.txt"), None);
+    // as long as Windows takes it without (`\\nas\media\` and 247: 259, with the NUL 260)
+    assert!(plain(&format!(r"\\?\UNC\nas\media\{}", "a".repeat(247))).is_some());
+    assert_eq!(
+        plain(&format!(r"\\?\UNC\nas\media\{}", "a".repeat(248))),
+        None
+    );
+}
+
+/// `test_dir` through its drive's admin share (`\\localhost\C$`) is the share's path as
+/// written, not the `\\?\UNC\` Windows' `canonicalize` gives, also shown with `/`; where
+/// the share can't be reached (not an admin), nothing is checked
+#[cfg(windows)]
+#[test]
+fn test_open_share() {
+    let mut koil = test_koil();
+    let (root, name) = test_drive();
+    let rest = koil
+        .current_dir()
+        .strip_prefix(&root)
+        .unwrap()
+        .to_path_buf();
+    let letter = name.trim_end_matches(':');
+    let share = Path::new(&format!(r"\\localhost\{letter}$")).join(&rest);
+    if !share.is_dir() {
+        return;
+    }
+    koil.open(&share).unwrap();
+    assert_eq!(koil.current_dir(), share);
+    let shown = format!("//localhost/{letter}$/{}", with_slashes(&rest).display());
+    assert_eq!(with_slashes(koil.current_dir()), PathBuf::from(shown));
+    // and its dirs, from there
+    koil.open("dir").unwrap();
+    assert_eq!(koil.current_dir(), share.join("dir"));
+}
+
 #[cfg(windows)]
 #[test]
 fn test_drives_update() {

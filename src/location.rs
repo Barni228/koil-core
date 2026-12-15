@@ -281,12 +281,59 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
             c => {
                 resolved.push(c);
                 if on_disk(&resolved) {
-                    resolved = dunce::canonicalize(&resolved)?;
+                    resolved = canonical(&resolved)?;
                 }
             }
         }
     }
     Ok(resolved)
+}
+
+/// `path` (on disk) canonicalized, on Windows without the `\\?\` that `canonicalize` puts
+/// before it, where it reads the same without: [`dunce`]'s, and a share's (see [`plain_unc`])
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    let path = dunce::canonicalize(path)?;
+    #[cfg(windows)]
+    let path = plain_unc(&path).unwrap_or(path);
+    Ok(path)
+}
+
+/// A share's verbatim `path` (`\\?\UNC\server\share\dir`) as users write it
+/// (`\\server\share\dir`), which [`dunce`] leaves as it is, so frontends showed the `\\?\`, and
+/// Windows' shell (thumbnails, Open With) takes no such path
+/// `None` if `path` is not one, or needs the `\\?\`: where a name would be read otherwise
+/// without it (one ending in `.` or a space, or a reserved one like `con`, as dunce tells
+/// them on a drive), or it is too long for Windows without it (`MAX_PATH`, with its NUL)
+#[cfg(windows)]
+pub(crate) fn plain_unc(path: &Path) -> Option<PathBuf> {
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Prefix;
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    let Prefix::VerbatimUNC(server, share) = prefix.kind() else {
+        return None;
+    };
+    let read_as_is = |name: &OsStr| {
+        let on_drive = Path::new(r"\\?\C:\").join(name);
+        dunce::simplified(&on_drive) != on_drive
+    };
+    let mut plain = OsString::from(r"\\");
+    plain.push(server);
+    plain.push(r"\");
+    plain.push(share);
+    let mut plain = PathBuf::from(plain);
+    for component in components {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) if read_as_is(name) => plain.push(name),
+            _ => return None,
+        }
+    }
+    (plain.as_os_str().encode_wide().count() < 260).then_some(plain)
 }
 
 /// [`std::path::absolute`], but on Windows a path with a root is kept as it is: Windows takes
