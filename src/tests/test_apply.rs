@@ -1939,3 +1939,54 @@ fn test_ids_for() {
     // copied, not moved
     assert!(paths.iter().all(|path| path.exists()));
 }
+
+/// A frontend shows the paths in a message its own way, and as text it has them in full
+#[test]
+fn test_messages() {
+    let (dir, other) = (Path::new("/dir"), Path::new("/other"));
+    let show = |path: &Path| match path.strip_prefix(dir) {
+        Ok(inside) => format!("<{}>", inside.display()),
+        Err(_) => "<elsewhere>".to_string(),
+    };
+    let copy = Action::Copy(other.join("a"), dir.join("a"));
+    assert_eq!("copy <elsewhere> -> <a>", copy.message(show));
+    assert_eq!("copy /other/a -> /dir/a", copy.to_string());
+
+    let failed = KoilError::ApplyFailed {
+        action: copy,
+        done: 1,
+        total: 3,
+        source: io::Error::other("why"),
+    };
+    let said = "Failed to copy <elsewhere> -> <a>, 1 of 3 changes were applied";
+    assert_eq!(said, failed.message(show));
+    let blocked = KoilError::UndoBlocked {
+        step: Undo::Rename(dir.join("b"), dir.join("a")),
+        blocked: Blocked::Taken(dir.join("a")),
+    };
+    let said = "Can't move <b> -> <a>, `<a>` already exists";
+    assert_eq!(said, blocked.message(show));
+    let said = "Can't move /dir/b -> /dir/a, `/dir/a` already exists";
+    assert_eq!(said, blocked.to_string());
+
+    let gone = EntryErrorKind::NotOnDisk(other.join("a"));
+    assert_eq!("`<elsewhere>` is no longer on disk", gone.message(show));
+    // what is wrong with it would not show otherwise
+    let absolute = EntryErrorKind::InvalidName(dir.join("a"));
+    assert_eq!(absolute.to_string(), absolute.message(show));
+    let opened = Warning::DirNotFound {
+        requested: dir.join("a/b"),
+        opened: dir.join("a"),
+    };
+    let said = "`<a/b>` is not a directory, opened `<a>` instead";
+    assert_eq!(said, opened.message(|path| show(&with_slashes(path))));
+
+    // it says all there is to say, so a frontend that adds what caused it does not say it twice
+    let limit = OverLimit::Matches {
+        pattern: "*".to_string(),
+        limit: 1,
+    };
+    let error = OpenError::from(limit.clone());
+    assert_eq!(limit.to_string(), error.to_string());
+    assert!(std::error::Error::source(&error).is_none());
+}

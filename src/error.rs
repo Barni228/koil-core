@@ -1,9 +1,27 @@
 //! The errors and warnings that koil returns
+//!
+//! Those that name paths have a `message`, which takes how to show them: a frontend shows them
+//! its own way (relative to the open dir, with `~`), without wording the messages again. What
+//! they are as text (`Display`) is that with full paths
 
 use crate::apply::{Blocked, Undo};
 use crate::{Action, Id, shown};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{fmt, io};
+
+/// `Display` for types whose `message` takes how to show their paths: with full paths (see
+/// [`shown`])
+macro_rules! display_with_full_paths {
+    ($($type:ty),*) => {$(
+        impl fmt::Display for $type {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.message(shown))
+            }
+        }
+    )*};
+}
+
+display_with_full_paths!(Warning, KoilError, OpenError, EntryErrorKind);
 
 /// Something that did not stop koil, but user should know about
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,17 +44,17 @@ pub enum Warning {
     },
 }
 
-impl fmt::Display for Warning {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Warning {
+    /// What it says, with each path as `show` gives it (see [`KoilError::message`])
+    pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
         match self {
-            Warning::DirNotFound { requested, opened } => write!(
-                f,
+            Warning::DirNotFound { requested, opened } => format!(
                 "`{}` is not a directory, opened `{}` instead",
-                shown(requested),
-                shown(opened)
+                show(requested),
+                show(opened)
             ),
             Warning::OverLimit { error, opened } => {
-                write!(f, "{error}, opened `{}` instead", shown(opened))
+                format!("{error}, opened `{}` instead", show(opened))
             }
         }
     }
@@ -44,10 +62,8 @@ impl fmt::Display for Warning {
 
 #[derive(Debug, thiserror::Error)]
 pub enum KoilError {
-    #[error("IO Error")]
     IOError(#[from] io::Error),
 
-    #[error("Failed to {action}, {done} of {total} changes were applied")]
     ApplyFailed {
         action: Action,
         /// How many actions ran before this one, they can be undone
@@ -59,10 +75,11 @@ pub enum KoilError {
 
     /// [`Koil::undo`](crate::Koil::undo) or [`Koil::undo_only`](crate::Koil::undo_only) can
     /// not run a step, so nothing was undone
-    #[error("Can not {step}, {blocked}")]
-    UndoBlocked { step: Undo, blocked: Blocked },
+    UndoBlocked {
+        step: Undo,
+        blocked: Blocked,
+    },
 
-    #[error("Failed to {step}, {done} of {total} changes were undone")]
     UndoFailed {
         step: Undo,
         /// How many steps ran before this one, the rest can be undone again
@@ -72,69 +89,129 @@ pub enum KoilError {
         source: io::Error,
     },
 
-    #[error("Some changes are not applied yet, apply them or remove them from the listing first")]
     PendingChanges,
 
-    #[error("Nothing to undo")]
     NothingToUndo,
 
     /// [`Koil::unapply`](crate::Koil::unapply) was given an apply that is not the last one,
     /// so the changes pending before it would have what was applied since pending again
-    #[error("Something was applied after it, undo that first")]
     AppliedSince,
 
     /// [`Koil::create_now`](crate::Koil::create_now) was given a path that the changes do not
     /// create or copy to
-    #[error("`{}` is not new", shown(.0))]
     NotNew(PathBuf),
 
     /// [`Koil::create_now`](crate::Koil::create_now) can not create the path without applying
     /// other changes, like the one that moves away what is at the path now
-    #[error("`{}` can not be created before the other changes are applied", shown(.0))]
     NeedsChanges(PathBuf),
 
     /// An apply would delete a path that has no trash to go to (see
     /// [`trash::has_trash`](crate::trash::has_trash)), which it was not allowed to delete for
     /// good, so nothing was applied
-    #[error("`{}` can not go to the trash, as its folder has none", shown(.0))]
     NoTrash(PathBuf),
+}
+
+impl KoilError {
+    /// What it says, like its text (`Display`), but with each path as `show` gives it, rather
+    /// than in full: a frontend can show one relative to the open dir, or with `~`, as it
+    /// shows every other. What caused it ([`std::error::Error::source`]) is not in it, and
+    /// names its own paths in full
+    pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
+        match self {
+            KoilError::IOError(_) => "IO Error".to_string(),
+            KoilError::ApplyFailed {
+                action,
+                done,
+                total,
+                ..
+            } => format!(
+                "Failed to {}, {done} of {total} changes were applied",
+                action.message(show)
+            ),
+            KoilError::UndoBlocked { step, blocked } => {
+                format!("Can't {}, {}", step.message(&show), blocked.message(&show))
+            }
+            KoilError::UndoFailed {
+                step, done, total, ..
+            } => format!(
+                "Failed to {}, {done} of {total} changes were undone",
+                step.message(show)
+            ),
+            KoilError::PendingChanges => "Some changes are not applied yet, apply them or remove \
+                                          them from the listing first"
+                .to_string(),
+            KoilError::NothingToUndo => "Nothing to undo".to_string(),
+            KoilError::AppliedSince => {
+                "Something was applied after it, undo that first".to_string()
+            }
+            KoilError::NotNew(p) => format!("`{}` is not new", show(p)),
+            KoilError::NeedsChanges(p) => format!(
+                "`{}` can't be created before the other changes are applied",
+                show(p)
+            ),
+            KoilError::NoTrash(p) => format!(
+                "`{}` can't go to the trash, as its folder has none",
+                show(p)
+            ),
+        }
+    }
 }
 
 /// Why [`Koil::open`](crate::Koil::open) failed, nothing was changed
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
-    #[error("Can not read the dir")]
     Io(#[from] io::Error),
 
     /// The first part of the path that is neither on disk nor new in the diff
-    #[error("`{}` does not exist", shown(.0))]
     NotFound(PathBuf),
 
     /// The first part of the path that is a file, on disk or new in the diff
-    #[error("`{}` is a file, not a directory", shown(.0))]
     NotADirectory(PathBuf),
 
     /// A pattern (as read) whose base is the drives (see
     /// [`Koil::shows_drives`](crate::Koil::shows_drives)), which are no dir to search
-    #[error("A pattern can not search the drives, start it with one, like `C:/{0}`")]
     PatternInDrives(String),
 
-    #[error("`{glob}` is not a valid glob pattern")]
     InvalidGlob {
         glob: String,
         #[source]
         source: GlobError,
     },
 
-    #[error("`{regex}` is not a valid regex")]
     InvalidRegex {
         regex: String,
         #[source]
         source: fancy_regex::Error,
     },
 
-    #[error(transparent)]
-    OverLimit(#[from] OverLimit),
+    /// Says only what `OverLimit` does, so that is not what caused it
+    OverLimit(OverLimit),
+}
+
+impl From<OverLimit> for OpenError {
+    fn from(error: OverLimit) -> Self {
+        OpenError::OverLimit(error)
+    }
+}
+
+impl OpenError {
+    /// What it says, with each path as `show` gives it (see [`KoilError::message`]), but the
+    /// patterns as they were written
+    pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
+        match self {
+            OpenError::Io(_) => "Can't read the dir".to_string(),
+            OpenError::NotFound(p) => format!("`{}` does not exist", show(p)),
+            OpenError::NotADirectory(p) => format!("`{}` is a file, not a directory", show(p)),
+            OpenError::PatternInDrives(pattern) => {
+                format!("A pattern can't search the drives, start it with one, like `C:/{pattern}`")
+            }
+            OpenError::InvalidGlob { glob, .. } => {
+                format!("`{glob}` is not a valid glob pattern")
+            }
+            OpenError::InvalidRegex { regex, .. } => format!("`{regex}` is not a valid regex"),
+            OpenError::OverLimit(error) => error.to_string(),
+        }
+    }
 }
 
 /// Why a glob is not valid, see [`OpenError::InvalidGlob`]
@@ -216,16 +293,10 @@ pub struct EntryError {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EntryErrorKind {
-    #[error("ID `{0}` is not recognized")]
     UnknownId(Id),
 
-    #[error(
-        "`{}` is not a valid name, it can not be empty, absolute, or contain `.` or `..`",
-        shown(.0)
-    )]
     InvalidName(PathBuf),
 
-    #[error("`{}` appears more than once", path.display())]
     Duplicate {
         path: PathBuf,
         /// Index of the entry where this path appears first
@@ -234,55 +305,95 @@ pub enum EntryErrorKind {
 
     /// A parent of the entry is a file, so nothing can be inside it, or the entry is a file
     /// that something is written inside in another listing (or as a nested name like `dir/A`)
-    #[error("`{}` is not a directory", .0.display())]
     NotADirectory(PathBuf),
 
     /// The entry is new, copied or moved into this dir (or into a dir moved into it), which is
     /// deleted: it would be made, and then go to the trash with the dir
-    #[error("`{}` is deleted, so nothing can go into it", shown(.0))]
     IntoDeleted(PathBuf),
 
     /// Something that is not deleted or moved away is already at this path, maybe hidden or
     /// ignored, or with a name that only differs in case on a filesystem that ignores case
     /// Or something else is written at this path where this listing does not show it (in the
     /// listing of another dir, or as a nested name like `dir/A`), which applying would create
-    #[error("`{}` already exists", .0.display())]
     AlreadyExists(PathBuf),
 
     /// The entry is a dir copied or moved to a path inside it: the move would fail, and the
     /// copy would copy itself again, until the path is too long
-    #[error("`{}` would copy or move a dir into itself", .0.display())]
     IntoItself(PathBuf),
 
     /// A part of the name is longer than most filesystems allow
-    #[error("`{name}` is {len} bytes long, but a name can be at most 255")]
-    NameTooLong { name: String, len: usize },
+    NameTooLong {
+        name: String,
+        len: usize,
+    },
 
     /// A part of the name has a control character, which breaks terminals and scripts
-    #[error("`{}` has the control character {char:?}", name.escape_debug())]
-    ControlCharacter { name: String, char: char },
+    ControlCharacter {
+        name: String,
+        char: char,
+    },
 
     /// The entry's ID is of a path that is no longer on disk (it was deleted, or moved where
     /// koil did not see it go), so nothing can be done with it
-    #[error("`{}` is no longer on disk", shown(.0))]
     NotOnDisk(PathBuf),
 
     /// On Windows, a name it can not use (elsewhere only a warning): a character it does not
     /// allow, a reserved name, or a `.` at the end, which it would remove
-    #[error("{0}")]
     WindowsName(EntryWarningKind),
 
     /// The ID of a drive's root (the path), which is in no dir, written anywhere but at its
     /// own name in the listing of the drives (see
     /// [`Koil::shows_drives`](crate::Koil::shows_drives)): it can not be renamed, moved or
     /// copied
-    #[error("`{}` is a drive, which can not be renamed, moved or copied", shown(.0))]
     Drive(PathBuf),
 
     /// An entry in the listing of the drives that is not one of them (by its name, as
     /// written): new, or another ID moved there
-    #[error("`{}` is not a drive, and only the drives can be here", shown(.0))]
     NotADrive(PathBuf),
+}
+
+impl EntryErrorKind {
+    /// What it says, with each path as `show` gives it (see [`KoilError::message`]): a name as
+    /// the listing has it is relative already, but what is not in the open dir is in full
+    /// A name that is wrong as it is written ([`EntryErrorKind::InvalidName`],
+    /// [`EntryErrorKind::NotADrive`]) stays so: shown relative, an absolute one would look fine
+    pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
+        match self {
+            EntryErrorKind::UnknownId(id) => format!("ID `{id}` is not recognized"),
+            EntryErrorKind::InvalidName(p) => format!(
+                "`{}` is not a valid name, it can't be empty, absolute, or contain `.` or `..`",
+                shown(p)
+            ),
+            EntryErrorKind::Duplicate { path, .. } => {
+                format!("`{}` appears more than once", show(path))
+            }
+            EntryErrorKind::NotADirectory(p) => format!("`{}` is not a directory", show(p)),
+            EntryErrorKind::IntoDeleted(p) => {
+                format!("`{}` is deleted, so nothing can go into it", show(p))
+            }
+            EntryErrorKind::AlreadyExists(p) => format!("`{}` already exists", show(p)),
+            EntryErrorKind::IntoItself(p) => {
+                format!("`{}` would copy or move a dir into itself", show(p))
+            }
+            EntryErrorKind::NameTooLong { name, len } => {
+                format!("`{name}` is {len} bytes long, but a name can be at most 255")
+            }
+            EntryErrorKind::ControlCharacter { name, char } => format!(
+                "`{}` has the control character {char:?}",
+                name.escape_debug()
+            ),
+            EntryErrorKind::NotOnDisk(p) => format!("`{}` is no longer on disk", show(p)),
+            EntryErrorKind::WindowsName(kind) => kind.to_string(),
+            EntryErrorKind::Drive(p) => format!(
+                "`{}` is a drive, which can't be renamed, moved or copied",
+                show(p)
+            ),
+            EntryErrorKind::NotADrive(p) => format!(
+                "`{}` is not a drive, and only the drives can be here",
+                shown(p)
+            ),
+        }
+    }
 }
 
 /// Something about one of the entries given to [`Koil::update`](crate::Koil::update) that is
@@ -298,7 +409,7 @@ pub struct EntryWarning {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EntryWarningKind {
-    #[error("`{name}` has `{chars}`, which can not be used in names on Windows")]
+    #[error("`{name}` has `{chars}`, which can't be used in names on Windows")]
     WindowsCharacter { name: String, chars: String },
 
     #[error("`{name}` has `{chars}`, which must be quoted in a shell")]

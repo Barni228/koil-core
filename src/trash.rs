@@ -66,7 +66,7 @@ pub(crate) fn no_trash(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "`{}` can not go to the trash, as its folder has none",
+            "`{}` can't go to the trash, as its folder has none",
             shown(path)
         ),
     )
@@ -316,7 +316,7 @@ mod platform {
             })
             .max_by_key(|item| item.time_deleted)
             .map(|item| (PathBuf::from(&item.id), stamp(&item)))
-            .ok_or_else(|| io::Error::other("Can not find the trashed item in the trash"))
+            .ok_or_else(|| io::Error::other("Can't find the trashed item in the trash"))
     }
 
     pub fn restore(trashed: &Trashed) -> io::Result<()> {

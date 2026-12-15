@@ -55,19 +55,25 @@ impl Action {
         };
         Ok(Some(undo))
     }
+
+    /// What the action does, like `move a -> b`, with each path as `show` gives it (see
+    /// [`KoilError::message`](crate::KoilError::message))
+    pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
+        match self {
+            Action::CreateFile(n) => format!("create {}", show(n)),
+            Action::CreateDir(n) => format!("create {}/", show(n)),
+            Action::DeleteFile(n) => format!("delete {}", show(n)),
+            Action::DeleteDir(n) => format!("delete {}/", show(n)),
+            Action::Rename(s, d) => format!("move {} -> {}", show(s), show(d)),
+            Action::Copy(s, d) => format!("copy {} -> {}", show(s), show(d)),
+        }
+    }
 }
 
-/// What the action does, with full paths, like `move a -> b`
+/// [`Action::message`] with full paths
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Action::CreateFile(n) => write!(f, "create {}", shown(n)),
-            Action::CreateDir(n) => write!(f, "create {}/", shown(n)),
-            Action::DeleteFile(n) => write!(f, "delete {}", shown(n)),
-            Action::DeleteDir(n) => write!(f, "delete {}/", shown(n)),
-            Action::Rename(s, d) => write!(f, "move {} -> {}", shown(s), shown(d)),
-            Action::Copy(s, d) => write!(f, "copy {} -> {}", shown(s), shown(d)),
-        }
+        f.write_str(&self.message(shown))
     }
 }
 
@@ -100,9 +106,23 @@ impl Undo {
             }
             Undo::Restore(t) => trash::restore(t)?,
             Undo::Rename(s, d) => Action::Rename(s.clone(), d.clone()).run().map(|_| ())?,
-            Undo::Lost(n) => return Err(io::Error::other(deleted_for_good(n))),
+            Undo::Lost(n) => {
+                let blocked = Blocked::DeletedForGood(n.clone());
+                return Err(io::Error::other(blocked.to_string()));
+            }
         }
         Ok(())
+    }
+
+    /// What the step does, like `move a -> b`, with each path as `show` gives it (see
+    /// [`KoilError::message`](crate::KoilError::message))
+    pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
+        match self {
+            Undo::Trash(n) => format!("trash {}", show(n)),
+            Undo::Restore(t) => format!("restore {}", show(&t.original)),
+            Undo::Lost(n) => format!("restore {}", show(n)),
+            Undo::Rename(s, d) => format!("move {} -> {}", show(s), show(d)),
+        }
     }
 
     /// What this step deletes for good, if it trashes what an apply made and there is no
@@ -134,14 +154,6 @@ impl Undo {
             Undo::Rename(s, d) => vec![s, d],
         }
     }
-}
-
-/// Why what was at `path` can not come back
-fn deleted_for_good(path: &Path) -> String {
-    format!(
-        "`{}` was deleted for good, as its folder had no trash",
-        shown(path)
-    )
 }
 
 /// What may be deleted for good where there is no trash (see [`trash::has_trash`]): what user
@@ -187,19 +199,30 @@ pub enum Blocked {
     NoTrash(#[serde(with = "crate::serde_path")] PathBuf),
 }
 
-impl fmt::Display for Blocked {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Blocked {
+    /// Why it can not run, with each path as `show` gives it (see
+    /// [`KoilError::message`](crate::KoilError::message))
+    pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
         match self {
-            Blocked::Missing(p) => write!(f, "`{}` is gone", shown(p)),
-            Blocked::Taken(p) => write!(f, "`{}` already exists", shown(p)),
-            Blocked::NotInTrash(p) => write!(f, "`{}` is no longer in the trash", shown(p)),
-            Blocked::DeletedForGood(p) => write!(f, "{}", deleted_for_good(p)),
-            Blocked::NoTrash(p) => write!(
-                f,
-                "`{}` can not go to the trash, as its folder has none",
-                shown(p)
+            Blocked::Missing(p) => format!("`{}` is gone", show(p)),
+            Blocked::Taken(p) => format!("`{}` already exists", show(p)),
+            Blocked::NotInTrash(p) => format!("`{}` is no longer in the trash", show(p)),
+            Blocked::DeletedForGood(p) => format!(
+                "`{}` was deleted for good, as its folder had no trash",
+                show(p)
+            ),
+            Blocked::NoTrash(p) => format!(
+                "`{}` can't go to the trash, as its folder has none",
+                show(p)
             ),
         }
+    }
+}
+
+/// [`Blocked::message`] with full paths
+impl fmt::Display for Blocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message(shown))
     }
 }
 
@@ -317,15 +340,10 @@ impl Simulated {
     }
 }
 
-/// What the step does, with full paths, like `move a -> b`
+/// [`Undo::message`] with full paths
 impl fmt::Display for Undo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Undo::Trash(n) => write!(f, "trash {}", shown(n)),
-            Undo::Restore(t) => write!(f, "restore {}", shown(&t.original)),
-            Undo::Lost(n) => write!(f, "restore {}", shown(n)),
-            Undo::Rename(s, d) => write!(f, "move {} -> {}", shown(s), shown(d)),
-        }
+        f.write_str(&self.message(shown))
     }
 }
 
@@ -415,7 +433,7 @@ pub(crate) fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
     Err(io::Error::new(
         err.kind(),
         format!(
-            "`{}` was copied to `{}`, but can not be removed: {err}",
+            "`{}` was copied to `{}`, but can't be removed: {err}",
             shown(src),
             shown(dst)
         ),
@@ -599,11 +617,7 @@ pub(crate) fn inside(src: &Path, dst: &Path) -> bool {
 pub(crate) fn into_itself(src: &Path, dst: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!(
-            "`{}` can not go into itself, at `{}`",
-            shown(src),
-            shown(dst)
-        ),
+        format!("`{}` can't go into itself, at `{}`", shown(src), shown(dst)),
     )
 }
 
