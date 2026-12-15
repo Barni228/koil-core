@@ -926,6 +926,15 @@ impl Koil {
         self.ids.iter().position(|p| p == path).map(to_id)
     }
 
+    /// The ID of each of `paths` (absolute), a new one for a path koil has not seen in any dir
+    /// it opened: a frontend writes it in a listing to copy there what no listing showed, like
+    /// what it unpacked from an archive
+    /// What is at the path must be there by the time [`Koil::update`] reads it, which copies
+    /// it, and leaves it where it is, as it does an entry of another dir
+    pub fn ids_for(&mut self, paths: Vec<PathBuf>) -> Vec<Id> {
+        self.indexes_of(paths).into_iter().map(to_id).collect()
+    }
+
     /// `path` relative to [`Koil::current_dir`], only with `/` (see [`with_slashes`]), like
     /// the names in the listing, `None` if it is not inside it
     /// In the drives (see [`Koil::shows_drives`]), it is its drive's name and the rest of it

@@ -16,7 +16,7 @@ What the GUI expects, so keep the API fitting it:
 - It highlights the line an error (and later, a warning) is about, so problems must point at an entry (`EntryError::entry` is the index into the entries given to `update`), not just say that something is wrong.
 - It shows the actions to confirm, like `MOVE a -> b` / `CREATE new` (it matches on `Action`, and `Display` gives `move a -> b`), and user can leave some of them out for later (`Koil::changes`, `Koil::apply_only`), or take some back (`Koil::discard_only`).
 - It opens a new file to write in it, after asking to create it then and there, keeping the other changes (`Koil::create_steps`, `Koil::create_now`), and so a copy (`Koil::copied_from`), and makes the copies of a file before user changes it (`Koil::copies_of`).
-- It needs the name of an entry from just its ID (`Koil::path_of`, and `Koil::id_of` the other way), and paths relative to the open dir (`Koil::relative`).
+- It needs the name of an entry from just its ID (`Koil::path_of`, and `Koil::id_of` the other way), an ID for what no listing showed, to write it in one, which copies it there (`Koil::ids_for`: what the GUI unpacked from a zip), and paths relative to the open dir (`Koil::relative`).
 - It marks the entries that applying would change (`Koil::is_pending`: new, or not at their ID's path).
 - It sorts the listing as user picks (`Settings::sort`), shows what it is sorted by after each line (`Koil::metadata`: a size, a date), and puts an entry that changed on disk where the listing would have it (`Koil::compare`).
 - It watches the open dir and shows what changes on disk right away, keeping the user's edits (`Koil::sync`, `Koil::watched`), and asks about what goes against them (`Conflict`, `Koil::resolve`).

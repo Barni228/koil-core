@@ -1902,3 +1902,40 @@ fn test_no_recycle_bin_on_shares() {
     assert!(!has_trash(Path::new(r"\\?\UNC\nowhere-koil\share\x")));
     assert!(has_trash(&std::env::temp_dir()));
 }
+
+/// A frontend copies what no listing showed, by the IDs it gives it
+#[test]
+fn test_ids_for() {
+    let (temp, other) = (test_temp_dir(), tempfile::tempdir().unwrap());
+    fs::create_dir(other.path().join("made")).unwrap();
+    fs::write(other.path().join("made/f"), "f").unwrap();
+    fs::write(other.path().join("g"), "g").unwrap();
+    let mut koil = temp_koil(&temp);
+    let paths = ["made", "g"].map(|name| other.path().join(name));
+    let ids = koil.ids_for(paths.to_vec());
+    assert_eq!(ids, paths.clone().map(|path| koil.id_of(&path).unwrap()));
+    // the same again, also next to one koil has from its listing
+    let (a, g) = (id(&koil, "a"), paths[1].clone());
+    let again = koil.ids_for(vec![koil.path_of(a).unwrap().to_path_buf(), g]);
+    assert_eq!(vec![a, ids[1]], again);
+
+    let mut entries = koil.listing();
+    entries.extend([with_id(ids[0], "made/"), with_id(ids[1], "dir/g2")]);
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    let after = [
+        [
+            ("a", Some("a")),
+            ("b", Some("b")),
+            ("dir/g2", Some("g")),
+            ("made", None),
+            ("made/f", Some("f")),
+        ]
+        .as_slice(),
+        &DIR,
+    ]
+    .concat();
+    assert_eq!(tree(&after), snapshot(temp.path()));
+    // copied, not moved
+    assert!(paths.iter().all(|path| path.exists()));
+}
