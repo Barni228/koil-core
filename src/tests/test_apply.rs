@@ -524,6 +524,54 @@ fn test_undo_step_with_the_steps_it_needs() {
     assert_eq!(before, snapshot(temp.path()));
 }
 
+/// Renumbering files is a chain of renames, where undoing each needs the one before it undone,
+/// and a history can have thousands of steps: each is checked once, not again with every step
+/// it needs (1000 took minutes), and neither is each name written with every change
+#[test]
+fn test_undo_many_renumbered() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = |i: usize| root.join(format!("{i:04}"));
+    for i in 0..1000 {
+        fs::write(file(i), i.to_string()).unwrap();
+    }
+    let before = snapshot(&root);
+    let mut koil = temp_koil(&temp);
+    let mut entries = koil.listing();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.name = format!("{:04}", i + 1).into();
+    }
+    assert_eq!(Ok(Vec::new()), koil.check(&entries));
+    koil.update(&entries).unwrap();
+    assert_eq!(1000, koil.apply().unwrap().changes);
+    assert_eq!("999", fs::read_to_string(file(1000)).unwrap());
+
+    // in the order they run, `0001` goes back to `0000` first
+    let undoable = koil.undoable().unwrap().remove(0);
+    assert_eq!(None, undoable.blocked);
+    for (k, step) in undoable.steps.iter().enumerate() {
+        let needs: Vec<(usize, usize)> = k.checked_sub(1).map(|k| (0, k)).into_iter().collect();
+        assert_eq!((needs, None), (step.needs.clone(), step.blocked.clone()));
+    }
+
+    // one that can not run blocks every one that needs it, also through others, and is what
+    // each says stops it
+    fs::remove_file(file(501)).unwrap();
+    let undoable = koil.undoable().unwrap().remove(0);
+    let why = (
+        undoable.applied.steps[500].clone(),
+        Blocked::Missing(file(501)),
+    );
+    assert_eq!(Some(why.clone()), undoable.blocked);
+    for (k, step) in undoable.steps.iter().enumerate() {
+        assert_eq!((k >= 500).then(|| why.clone()), step.blocked);
+    }
+
+    fs::write(file(501), "500").unwrap();
+    assert_eq!(1000, koil.undo().unwrap().changes);
+    assert_eq!(before, snapshot(&root));
+}
+
 #[test]
 fn test_undo_step_inside_a_renamed_dir() {
     let temp = test_temp_dir();
@@ -1546,6 +1594,47 @@ fn test_move_across_fails_whole() {
     set_mode("moved/sub", 0o755);
     assert_eq!(after, snapshot(&root.join("moved")));
     assert!(root.join("dir/sub/y").exists());
+}
+
+/// A copy that fails halfway leaves nothing, so the dir it made is not taken for what it copies,
+/// and it can be made again once nothing stops it
+#[cfg(unix)]
+#[test]
+fn test_copy_fails_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = test_temp_dir();
+    let root = temp.path();
+    let before = snapshot(root);
+    let set_mode = |path: &str, mode| {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let mut koil = temp_koil(&temp);
+    let mut entries = koil.listing();
+    entries.push(with_id(id(&koil, "dir"), "copy/"));
+    koil.update(&entries).unwrap();
+    let picked = all_changes(&koil);
+
+    // `dir/x` is copied, or `dir/sub` made, before `dir/sub/y` can not be read
+    set_mode("dir/sub/y", 0o000);
+    let error = koil.apply_only(&picked, &[]).unwrap_err();
+    assert!(
+        matches!(error, KoilError::ApplyFailed { done: 0, .. }),
+        "{error:?}"
+    );
+    set_mode("dir/sub/y", 0o644);
+    assert_eq!(before, snapshot(root));
+    assert!(koil.history().is_empty());
+
+    // it is still pending, and the listing has it once
+    assert_eq!(Ok(Vec::new()), koil.check(&koil.listing()));
+    assert_eq!(picked, all_changes(&koil));
+    koil.apply_only(&picked, &[]).unwrap();
+    assert_eq!(snapshot(&root.join("dir")), snapshot(&root.join("copy")));
+
+    // a path that is taken is not what was copied, so it stays
+    let error = Action::Copy(root.join("a"), root.join("b")).run();
+    assert_eq!(io::ErrorKind::AlreadyExists, error.unwrap_err().kind());
+    assert_eq!("b", fs::read_to_string(root.join("b")).unwrap());
 }
 
 /// A temp dir on another filesystem than [`test_temp_dir`]'s, which nothing there can be

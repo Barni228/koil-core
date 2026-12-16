@@ -7,7 +7,6 @@ use crate::error::io_error;
 use crate::pattern::{View, Walked};
 use crate::sync::{FileKey, Seen};
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf, is_separator};
@@ -674,10 +673,7 @@ impl Koil {
     /// A frontend opens it only once it is copied (with [`Koil::create_now`]), as a new file,
     /// rather than open the file it copies: what it changes there, the copy would get too
     pub fn copied_from(&self, path: &Path) -> Option<PathBuf> {
-        (self.diff.clone().actions().into_iter()).find_map(|action| match action {
-            Action::Copy(source, to) if to == path => Some(source),
-            _ => None,
-        })
+        self.diff.copied_from(path).map(Path::to_path_buf)
     }
 
     /// Where applying copies `path`, or a dir it is in, sorted: a copy is of what is on disk
@@ -732,30 +728,54 @@ impl Koil {
     /// Fails if there are changes that are not applied, since undo would make them wrong
     pub fn undoable(&self) -> Result<Vec<Undoable>, KoilError> {
         self.check_nothing_pending()?;
-        let needs = self.undo_needs();
         let step_needs = self.step_needs();
-        let trash = trash::Contents::default();
-        let undoable = (self.undo.iter().zip(&needs).enumerate())
-            .map(|(i, (applied, direct))| {
-                // with every apply it needs, newest first, as they would be undone
-                let with = with_needs(&needs, i);
-                let steps = with.iter().rev().flat_map(|&j| &self.undo[j].steps);
-                let each = (step_needs[i].iter().enumerate())
-                    .map(|(k, direct)| {
-                        let with = with_step_needs(&step_needs, (i, k));
-                        let steps = with.iter().map(|&(Reverse(j), k)| &self.undo[j].steps[k]);
-                        UndoableStep {
-                            needs: direct.clone(),
-                            blocked: apply::check(steps, &trash, &ForGood::Any).err(),
-                        }
+        let needs = undo_needs(&step_needs);
+        // every step, in the order they would run if all were undone, and where each apply's
+        // start. Each is checked once, as all before it would leave the disk: what a step does
+        // not need changes nothing that it asks about, so why it can not run is the same as with
+        // only what it needs, which is not run again for each (a step can need thousands)
+        let order: Vec<(usize, usize)> = (self.undo.iter().enumerate().rev())
+            .flat_map(|(i, applied)| (0..applied.steps.len()).map(move |k| (i, k)))
+            .collect();
+        let mut starts = vec![0; self.undo.len()];
+        for (at, &(i, k)) in order.iter().enumerate().rev() {
+            if k == 0 {
+                starts[i] = at;
+            }
+        }
+        let steps = order.iter().map(|&(i, k)| &self.undo[i].steps[k]);
+        let blocked = apply::check_each(steps, &trash::Contents::default(), &ForGood::Any);
+        let why = |at: usize| {
+            let (i, k) = order[at];
+            Some((self.undo[i].steps[k].clone(), blocked[at].clone()?))
+        };
+
+        // the first that can not run of each step and what it needs, which runs before it
+        let mut first: Vec<Option<usize>> = Vec::with_capacity(order.len());
+        for (at, &(i, k)) in order.iter().enumerate() {
+            let needed = (step_needs[i][k].iter()).filter_map(|&(j, k)| first[starts[j] + k]);
+            let own = blocked[at].is_some().then_some(at);
+            first.push(needed.chain(own).min());
+        }
+        // and of each apply, with every apply it needs, which are newer
+        let mut first_of: Vec<Option<usize>> = vec![None; self.undo.len()];
+        for (i, applied) in self.undo.iter().enumerate().rev() {
+            let needed = needs[i].iter().filter_map(|&j| first_of[j]);
+            let own = (0..applied.steps.len()).filter_map(|k| first[starts[i] + k]);
+            first_of[i] = needed.chain(own).min();
+        }
+
+        let undoable = (self.undo.iter().zip(needs).zip(step_needs).enumerate())
+            .map(|(i, ((applied, needs), step_needs))| Undoable {
+                applied: applied.clone(),
+                needs,
+                blocked: first_of[i].and_then(why),
+                steps: (step_needs.into_iter().enumerate())
+                    .map(|(k, needs)| UndoableStep {
+                        needs,
+                        blocked: first[starts[i] + k].and_then(why),
                     })
-                    .collect();
-                Undoable {
-                    applied: applied.clone(),
-                    needs: direct.clone(),
-                    blocked: apply::check(steps, &trash, &ForGood::Any).err(),
-                    steps: each,
-                }
+                    .collect(),
             })
             .collect();
         Ok(undoable)
@@ -782,7 +802,7 @@ impl Koil {
         self.check_nothing_pending()?;
         let picked: HashSet<&Applied> = picked.iter().collect();
         let mut undone: Vec<bool> = self.undo.iter().map(|a| picked.contains(a)).collect();
-        without_unmet(&self.undo_needs(), &mut undone);
+        without_unmet(&undo_needs(&self.step_needs()), &mut undone);
         // newest first, which also keeps the indexes of the rest as they are while each goes
         let order: Vec<(usize, Vec<usize>)> = (0..undone.len())
             .rev()
@@ -1199,33 +1219,6 @@ impl Koil {
         (self.seen).retain(|&index, _| !ids[index].ancestors().any(|a| removed.contains(a)));
     }
 
-    /// For each apply of [`Koil::history`], the newer ones it can not be undone without (see
-    /// [`Undoable::needs`])
-    fn undo_needs(&self) -> Vec<Vec<usize>> {
-        let paths: Vec<Vec<&Path>> = (self.undo.iter())
-            .map(|applied| applied.steps.iter().flat_map(Undo::paths).collect())
-            .collect();
-        // every path an apply changed, and the dirs they are in
-        let around: Vec<HashSet<&Path>> = (paths.iter())
-            .map(|paths| paths.iter().flat_map(|p| p.ancestors()).collect())
-            .collect();
-        let exact: Vec<HashSet<&Path>> = (paths.iter())
-            .map(|paths| paths.iter().copied().collect())
-            .collect();
-        // a path of one is a path of the other, a dir one is in, or inside one
-        let touches = |i: usize, j: usize| {
-            (paths[i].iter())
-                .any(|p| around[j].contains(p) || p.ancestors().any(|a| exact[j].contains(a)))
-        };
-        (0..self.undo.len())
-            .map(|i| {
-                (i + 1..self.undo.len())
-                    .filter(|&j| touches(i, j))
-                    .collect()
-            })
-            .collect()
-    }
-
     /// For each step of each apply of [`Koil::history`], the steps it can not be undone
     /// without (see [`UndoableStep::needs`]), sorted
     fn step_needs(&self) -> Vec<Vec<Vec<(usize, usize)>>> {
@@ -1262,7 +1255,8 @@ impl Koil {
     /// `steps` must be in the order they should run, nothing is remembered if it is empty
     fn push_undo(&mut self, mut steps: Vec<Undo>) {
         // a path inside a trashed dir goes to the trash with it, not as a separate item
-        let trashed: Vec<PathBuf> = steps
+        // (looked for by the dirs it is in, as an apply can make thousands)
+        let trashed: HashSet<PathBuf> = steps
             .iter()
             .filter_map(|s| match s {
                 Undo::Trash(p) => Some(p.clone()),
@@ -1270,7 +1264,7 @@ impl Koil {
             })
             .collect();
         steps.retain(|s| match s {
-            Undo::Trash(p) => !trashed.iter().any(|dir| p != dir && p.starts_with(dir)),
+            Undo::Trash(p) => !p.ancestors().skip(1).any(|dir| trashed.contains(dir)),
             _ => true,
         });
 
@@ -1647,7 +1641,7 @@ impl Koil {
             if index.is_some_and(|index| self.ids[index] == path) {
                 continue;
             }
-            if !written_elsewhere && self.taken(&path, index) {
+            if !written_elsewhere && self.taken(&path, index, &outcome) {
                 error(EntryErrorKind::AlreadyExists(self.name(&path)));
             }
             // a file that is not on disk yet, which something written elsewhere is inside (if it
@@ -1693,23 +1687,20 @@ impl Koil {
     }
 
     /// Whether something is at `path` on disk, which is not deleted or moved away in
-    /// [`Koil::diff`], so `path` can not be created there
+    /// [`Koil::diff`] (see `outcome` of it), so `path` can not be created there
     /// `index` is the ID of the entry that is written at `path`, if it has one
-    fn taken(&self, path: &Path, index: Option<usize>) -> bool {
+    fn taken(&self, path: &Path, index: Option<usize>, outcome: &Outcome) -> bool {
         if !on_disk(path) {
             return false;
         }
-        let same = |a: &Path| a == path || same_file(a, path).unwrap_or(false);
         // `mkdir -p` does nothing to a dir that is already there
         let new_dir = self.diff.without_id.get(path) == Some(&true);
         // a rename that only changes the case, on a filesystem that ignores case
-        let renamed = index.is_some_and(|index| same(&self.ids[index]));
-        let moved_away = self
-            .diff
-            .with_id
-            .values()
-            .any(|(before, afters)| same(before) && !afters.iter().any(|a| a == path));
-        !(renamed || moved_away || new_dir && path.is_dir())
+        let renamed = index.is_some_and(|index| {
+            let before = &self.ids[index];
+            before == path || same_file(before, path).unwrap_or(false)
+        });
+        !(renamed || outcome.frees(path) || new_dir && path.is_dir())
     }
 
     /// Every part of `path` (inside [`Koil::current_dir`]) that is not on disk yet, so it is a
@@ -1785,34 +1776,19 @@ fn without_unmet(needs: &[Vec<usize>], picked: &mut [bool]) {
     }
 }
 
-/// `from` and every item it needs, also through others, where `needs` are the items each
-/// needs directly
-fn with_needs(needs: &[Vec<usize>], from: usize) -> BTreeSet<usize> {
-    let mut with = BTreeSet::from([from]);
-    let mut stack = needs[from].clone();
-    while let Some(j) = stack.pop() {
-        if with.insert(j) {
-            stack.extend(&needs[j]);
-        }
-    }
-    with
-}
-
-/// The step `from` (its apply and its index in it) and every step it needs, also through
-/// others, where `needs` are the steps each needs directly (see [`UndoableStep::needs`]), in
-/// the order they would be undone: the newest apply first, and an apply's in their order
-fn with_step_needs(
-    needs: &[Vec<Vec<(usize, usize)>>],
-    from: (usize, usize),
-) -> BTreeSet<(Reverse<usize>, usize)> {
-    let mut with = BTreeSet::from([(Reverse(from.0), from.1)]);
-    let mut stack = needs[from.0][from.1].clone();
-    while let Some((i, k)) = stack.pop() {
-        if with.insert((Reverse(i), k)) {
-            stack.extend(&needs[i][k]);
-        }
-    }
-    with
+/// For each apply of [`Koil::history`], the newer ones it can not be undone without (see
+/// [`Undoable::needs`]), sorted: those with a step that one of its steps needs (see
+/// [`Koil::step_needs`])
+fn undo_needs(step_needs: &[Vec<Vec<(usize, usize)>>]) -> Vec<Vec<usize>> {
+    (step_needs.iter().enumerate())
+        .map(|(i, steps)| {
+            let applies: BTreeSet<usize> = (steps.iter().flatten())
+                .map(|&(j, _)| j)
+                .filter(|&j| j != i)
+                .collect();
+            applies.into_iter().collect()
+        })
+        .collect()
 }
 
 /// `name` as a path relative to the listing's dir, `None` if it is empty, absolute (or

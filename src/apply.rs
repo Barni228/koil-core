@@ -1,7 +1,7 @@
 use crate::trash::{self, Contents, Trashed};
 use crate::{Action, on_disk, rebase, shown};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, io, thread};
@@ -49,7 +49,7 @@ impl Action {
                 if inside(s, d) {
                     return Err(into_itself(s, d));
                 }
-                copy(s, d, false)?;
+                copy_whole(s, d, false)?;
                 Undo::Trash(d.clone())
             }
         };
@@ -239,10 +239,28 @@ pub(crate) fn check<'a>(
 ) -> Result<(), (Undo, Blocked)> {
     let mut disk = Simulated::default();
     for step in steps {
-        disk.run(step, trash, for_good)
+        disk.check(step, trash, for_good)
             .map_err(|blocked| (step.clone(), blocked))?;
+        disk.run(step);
     }
     Ok(())
+}
+
+/// Why each of `steps` can not run, if it can not, as [`check`] tells it, with all the steps
+/// before it run, also the ones that can not run themselves
+pub(crate) fn check_each<'a>(
+    steps: impl IntoIterator<Item = &'a Undo>,
+    trash: &Contents,
+    for_good: &ForGood,
+) -> Vec<Option<Blocked>> {
+    let mut disk = Simulated::default();
+    (steps.into_iter())
+        .map(|step| {
+            let blocked = disk.check(step, trash, for_good).err();
+            disk.run(step);
+            blocked
+        })
+        .collect()
 }
 
 /// The filesystem as some [`Undo`] steps would leave it, without running them
@@ -250,11 +268,15 @@ pub(crate) fn check<'a>(
 struct Simulated {
     /// What the steps did, in order
     done: Vec<Done>,
+    /// The indexes in `done` of what was done at each path, in order, so the ones that say
+    /// something about a path (done at it, or at a dir it is in) are found without going
+    /// through all of them, as an apply can have thousands
+    at: HashMap<PathBuf, Vec<usize>>,
 }
 
 enum Done {
     /// Nothing is at the path, nor inside it
-    Gone(PathBuf),
+    Gone,
     /// What was at the first path (and inside it) is at the second
     Moved(PathBuf, PathBuf),
     /// Something is at the path, but what is inside it is not known
@@ -267,23 +289,32 @@ impl Simulated {
     fn exists(&self, path: &Path) -> Option<bool> {
         let mut path = path.to_path_buf();
         // the newest step that says anything about it decides, a move sends it back to where
-        // it was before
-        for done in self.done.iter().rev() {
-            match done {
-                Done::Gone(p) if path.starts_with(p) => return Some(false),
-                Done::Moved(from, to) => {
-                    if let Some(back) = rebase(&path, to, from) {
-                        path = back;
-                    } else if path.starts_with(from) {
-                        return Some(false);
-                    }
-                }
-                Done::Restored(p) if path == *p => return Some(true),
-                Done::Restored(p) if path.starts_with(p) => return None,
-                _ => {}
+        // it was before, where the steps before that one decide
+        let mut before = self.done.len();
+        while let Some(newest) = self.newest(&path, before) {
+            match &self.done[newest] {
+                Done::Gone => return Some(false),
+                Done::Moved(from, to) => match rebase(&path, to, from) {
+                    Some(back) => path = back,
+                    None => return Some(false),
+                },
+                Done::Restored(p) => return (path == *p).then_some(true),
             }
+            before = newest;
         }
         Some(on_disk(&path))
+    }
+
+    /// The last step before the one at `before` in `done` that did something at `path`, or at
+    /// a dir it is in
+    fn newest(&self, path: &Path, before: usize) -> Option<usize> {
+        (path.ancestors())
+            .filter_map(|p| {
+                let done = self.at.get(p)?;
+                let earlier = done.partition_point(|&i| i < before);
+                done[..earlier].last().copied()
+            })
+            .max()
     }
 
     /// Something is (or may be) at `path`
@@ -302,15 +333,14 @@ impl Simulated {
         }
     }
 
-    /// Checks that `step` can run, as [`Undo::run`] would, then does it
-    fn run(&mut self, step: &Undo, trash: &Contents, for_good: &ForGood) -> Result<(), Blocked> {
+    /// Checks that `step` can run, as [`Undo::run`] would
+    fn check(&self, step: &Undo, trash: &Contents, for_good: &ForGood) -> Result<(), Blocked> {
         match step {
             Undo::Trash(p) => {
                 self.there(p)?;
                 if !for_good.allows(p) && !trash::has_trash(p) {
                     return Err(Blocked::NoTrash(p.clone()));
                 }
-                self.done.push(Done::Gone(p.clone()));
             }
             Undo::Lost(p) => return Err(Blocked::DeletedForGood(p.clone())),
             Undo::Restore(t) => {
@@ -323,7 +353,6 @@ impl Simulated {
                 if !trash::RESTORE_MAKES_PARENTS {
                     self.in_dir(&t.original)?;
                 }
-                self.done.push(Done::Restored(t.original.clone()));
             }
             Undo::Rename(s, d) => {
                 self.there(s)?;
@@ -333,10 +362,23 @@ impl Simulated {
                     return Err(Blocked::Taken(d.clone()));
                 }
                 self.in_dir(d)?;
-                self.done.push(Done::Moved(s.clone(), d.clone()));
             }
         }
         Ok(())
+    }
+
+    /// Does `step`
+    fn run(&mut self, step: &Undo) {
+        let done = match step {
+            Undo::Trash(_) => Done::Gone,
+            Undo::Lost(p) => Done::Restored(p.clone()),
+            Undo::Restore(t) => Done::Restored(t.original.clone()),
+            Undo::Rename(s, d) => Done::Moved(s.clone(), d.clone()),
+        };
+        for path in step.paths() {
+            (self.at.entry(path.to_path_buf()).or_default()).push(self.done.len());
+        }
+        self.done.push(done);
     }
 }
 
@@ -414,14 +456,7 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
 /// If it can not be copied, what was copied is removed, and `src` stays as it was; so it does
 /// if nothing of it can be removed (it is on a disk that can only be read)
 pub(crate) fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
-    // before anything is copied, so what is removed below is only what was copied
-    if on_disk(dst) {
-        return Err(already_exists(dst));
-    }
-    if let Err(err) = copy(src, dst, true) {
-        let _ = remove(dst, &mut false);
-        return Err(err);
-    }
+    copy_whole(src, dst, true)?;
     let mut removed = false;
     let Err(err) = remove(src, &mut removed) else {
         return Ok(());
@@ -472,7 +507,21 @@ fn remove(path: &Path, removed: &mut bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Copy a file, dir (recursively), or symlink (the link itself) from `src` to `dst`
+/// [`copy`] `src` to `dst`, which must be free, or nothing: if it fails, what was copied before
+/// that is removed, so a part of a dir is not taken for a copy of it, and the same copy can be
+/// made again once what stopped it is gone (a full disk, a file that can not be read)
+fn copy_whole(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
+    // before anything is copied, so what is removed below is only what was copied
+    if on_disk(dst) {
+        return Err(already_exists(dst));
+    }
+    copy(src, dst, moved).inspect_err(|_| {
+        let _ = remove(dst, &mut false);
+    })
+}
+
+/// Copy a file, dir (recursively), or symlink (the link itself) from `src` to `dst`, as far as
+/// it can, see [`copy_whole`]
 /// With `moved`, it is the copy of a move ([`move_across`]), which keeps what a rename would:
 /// when each was modified and accessed, and a dir's permissions (a file's are always copied),
 /// as far as the filesystem it goes to can keep them
@@ -568,21 +617,48 @@ fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Whether `a` and `b` are the same file, a link compared as itself, not what it points to
+/// (never where nothing tells files apart, see [`file_id`])
+pub(crate) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    if cfg!(not(any(unix, windows))) {
+        return Ok(false);
+    }
+    Ok(file_id(a)? == file_id(b)?)
+}
+
+/// What tells what is at a path apart from any other file while it is there, see [`file_id`]
+#[cfg(unix)]
+pub(crate) type FileId = (u64, u64);
+
+/// The volume serial and the file index, which the file is kept open for, as it is its own only
+/// that long
+#[cfg(windows)]
+pub(crate) type FileId = same_file::Handle;
+
+/// Nothing tells files apart there
+#[cfg(not(any(unix, windows)))]
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum FileId {}
+
+/// The [`FileId`] of what is at `path`, of a link itself, not what it points to
 /// Not `same_file::is_same_file`, which follows links, and on Unix opens both files to read
 /// them, which waits forever on a named pipe, and fails without read access
 #[cfg(unix)]
-pub(crate) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
     use std::os::unix::fs::MetadataExt;
-    let (a, b) = (a.symlink_metadata()?, b.symlink_metadata()?);
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    let meta = path.symlink_metadata()?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-pub(crate) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
     // opened here, as `same_file::is_same_file` follows links (and so would let `link` be
-    // renamed onto the file it points to), and compared by volume serial and file index
-    let handle = |path: &Path| same_file::Handle::from_file(open_itself(path)?);
-    Ok(handle(a)? == handle(b)?)
+    // renamed onto the file it points to)
+    same_file::Handle::from_file(open_itself(path)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn file_id(_path: &Path) -> io::Result<FileId> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Open what is at `path` only to read its information, which needs no access to the file:
@@ -597,11 +673,6 @@ pub(crate) fn open_itself(path: &Path) -> io::Result<fs::File> {
         .access_mode(0)
         .custom_flags(FLAGS)
         .open(path)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn same_file(_a: &Path, _b: &Path) -> io::Result<bool> {
-    Ok(false)
 }
 
 /// True if `dst` is inside `src`, a dir (not a symlink to one), so copying or moving `src` to

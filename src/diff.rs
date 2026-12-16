@@ -1,12 +1,16 @@
-use crate::apply::Undo;
+use crate::apply::{FileId, Undo, file_id};
 use crate::serde_path::Repr;
 use crate::{Action, on_disk, planner, rebase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Each ID, with the path it had before, and the paths it has after
-type WithId = HashMap<usize, (PathBuf, Vec<PathBuf>)>;
+/// The path an ID had before, and the paths it has after
+type Change = (PathBuf, Vec<PathBuf>);
+
+/// Each ID, with its change
+type WithId = HashMap<usize, Change>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diff {
@@ -216,6 +220,17 @@ impl Diff {
         }
     }
 
+    /// What this diff copies to `path`, as [`Diff::actions`] does, if it copies anything there
+    pub fn copied_from(&self, path: &Path) -> Option<&Path> {
+        self.with_id.values().find_map(|(before, afters)| {
+            let copied = before != path
+                && afters.iter().any(|a| a == path)
+                // else its last path is where it is renamed to
+                && (afters.contains(before) || afters.last().is_some_and(|a| a != path));
+            copied.then_some(before.as_path())
+        })
+    }
+
     /// Return true if `path` is a dir that does not exist yet, but will after this diff
     /// Either it is created, or something new is placed inside it
     pub fn creates_dir(&self, path: &Path) -> bool {
@@ -322,7 +337,7 @@ impl Diff {
 
 /// Whether an ID's change (its path before, and those after) changes nothing: it is only at
 /// the path it had
-fn unchanged((before, afters): &(PathBuf, Vec<PathBuf>)) -> bool {
+fn unchanged((before, afters): &Change) -> bool {
     afters.as_slice() == [before.as_path()]
 }
 
@@ -337,6 +352,10 @@ pub struct Outcome<'a> {
     deleted: HashSet<&'a Path>,
     /// Where each dir it renames goes, as [`Diff::actions`] picks it
     renamed: HashMap<&'a Path, &'a Path>,
+    diff: &'a Diff,
+    /// Its changes by the files they are of, only read for a path that none of them has (see
+    /// [`Outcome::frees`])
+    by_file: OnceCell<HashMap<FileId, Vec<&'a Change>>>,
 }
 
 impl Diff {
@@ -368,11 +387,40 @@ impl Diff {
             gone: self.gone_files(),
             deleted,
             renamed,
+            diff: self,
+            by_file: OnceCell::new(),
         }
     }
 }
 
 impl Outcome<'_> {
+    /// Whether it deletes or moves away what is at `path` on disk, so something else can be
+    /// there: also if it has it at another path, as a name that only differs in case is on a
+    /// filesystem that ignores case. That is asked of the disk for each change once, not for
+    /// each path (a thousand files renamed to each other's names took a second)
+    pub fn frees(&self, path: &Path) -> bool {
+        if self.gone.contains(path)
+            || self.deleted.contains(path)
+            || self.renamed.contains_key(path)
+        {
+            return true;
+        }
+        let Ok(file) = file_id(path) else {
+            return false;
+        };
+        let by_file = self.by_file.get_or_init(|| {
+            let mut by_file: HashMap<FileId, Vec<&Change>> = HashMap::new();
+            for change in self.diff.with_id.values() {
+                if let Ok(file) = file_id(&change.0) {
+                    by_file.entry(file).or_default().push(change);
+                }
+            }
+            by_file
+        });
+        (by_file.get(&file).into_iter().flatten())
+            .any(|(_, afters)| !afters.iter().any(|a| a == path))
+    }
+
     /// Where the rename of `path` takes it, `None` if it is not renamed
     pub fn renamed_to(&self, path: &Path) -> Option<&Path> {
         self.renamed.get(path).copied()
