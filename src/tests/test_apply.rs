@@ -530,7 +530,7 @@ fn test_undo_step_with_the_steps_it_needs() {
 #[test]
 fn test_undo_many_renumbered() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
     let file = |i: usize| root.join(format!("{i:04}"));
     for i in 0..1000 {
         fs::write(file(i), i.to_string()).unwrap();
