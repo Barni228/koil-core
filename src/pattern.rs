@@ -840,7 +840,8 @@ impl Koil {
     /// and without ignored paths if [`Settings::respect_gitignore`] is on, and what is at each
     /// (`None` if it can not be read)
     /// Fails if [`Koil::current_dir`] can not be read, but dirs inside it that can not be read
-    /// are skipped, or if a pattern goes over [`Limits`]
+    /// are skipped, or if a pattern goes over [`Limits`], or once it is to stop (see
+    /// [`Koil::open_until`])
     pub(crate) fn walk(&self, view: &View) -> Result<Walked, OpenError> {
         fs::read_dir(&self.current_dir)?;
         let max_depth = match &self.pattern {
@@ -867,6 +868,9 @@ impl Koil {
         let (searched, matched) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let over_limit = Mutex::new(None);
         let visit = |item: Result<DirEntry, ignore::Error>| {
+            if self.stopped() {
+                return WalkState::Quit;
+            }
             // what can not be read is skipped
             let Ok(item) = item else {
                 return WalkState::Continue;
@@ -924,6 +928,7 @@ impl Koil {
         if let Some(error) = over_limit.into_inner().unwrap() {
             return Err(error.into());
         }
+        self.check_stopped()?;
         let mut found = found.into_inner().unwrap();
         // the walk runs on many threads (but on the web), in no order, and new IDs are given in
         // this one; a dir's own entries have no `/` after the dir's, so their bytes are in the
@@ -936,17 +941,20 @@ impl Koil {
             }),
             _ => found.sort_unstable_by(|a, b| a.path().cmp(b.path())),
         }
-        Ok(seen_at(found, &self.settings))
+        let seen = seen_at(found, &self.settings, || self.stopped());
+        self.check_stopped()?;
+        Ok(seen)
     }
 }
 
 /// The paths of `items`, with what is at each (see [`Walked`]), read on as many threads as
 /// there are cores (but on the web), as it reads the disk again (and a dir's entries, when
 /// sorting by size): the walk reads a dir's entries on one thread, where a dir of 260,000 files
-/// took seconds
-fn seen_at(items: Vec<DirEntry>, settings: &Settings) -> Walked {
+/// took seconds; until it is `stopped`, and then some are left out
+fn seen_at(items: Vec<DirEntry>, settings: &Settings, stopped: impl Fn() -> bool + Sync) -> Walked {
     let read = |items: Vec<DirEntry>| -> Walked {
         (items.into_iter())
+            .take_while(|_| !stopped())
             .map(|item| {
                 let seen = (item.metadata().ok()).map(|m| Seen::new(item.path(), &m, settings));
                 (item.into_path(), seen)

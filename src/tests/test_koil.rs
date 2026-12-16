@@ -2762,6 +2762,67 @@ fn test_update_and_open_changes_nothing_if_it_fails() {
     assert_eq!(before, koil.save_state());
 }
 
+/// A dir is opened whole, or not at all once it is stopped, whenever that is
+#[test]
+fn test_open_until() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let (big, small) = (root.join("big"), root.join("small"));
+    fs::create_dir_all(small.join("in")).unwrap();
+    fs::create_dir(&big).unwrap();
+    for i in 0..3000 {
+        fs::write(big.join(i.to_string()), "").unwrap();
+    }
+    let interrupted = |result: Result<(), OpenError>| match result {
+        Err(OpenError::Io(error)) => error.kind() == io::ErrorKind::Interrupted,
+        _ => false,
+    };
+
+    // stopped before it starts, everything stays as it was, the settings too
+    let mut koil = Koil::default();
+    koil.open(&small).unwrap();
+    let stop = Arc::new(AtomicBool::new(true));
+    for location in [big.clone(), inside(&big, "**")] {
+        let result = koil.open_until(location, show_hidden(), Arc::clone(&stop));
+        assert!(interrupted(result));
+        assert_eq!(
+            (small.as_path(), 1),
+            (koil.current_dir(), koil.listing().len())
+        );
+        assert_eq!(&Settings::default(), koil.settings());
+    }
+
+    // not stopped, it is `open_with`, and once it is open, `stop` stops nothing
+    let stop = Arc::new(AtomicBool::new(false));
+    (koil.open_until(&big, show_hidden(), Arc::clone(&stop))).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(&show_hidden(), koil.settings());
+    koil.refresh().unwrap();
+    assert_eq!(3000, koil.listing().len());
+
+    // stopped anywhere in between, it never opens with some of the entries missing
+    for micros in (0..40_000).step_by(2000) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_micros(micros));
+                stop.store(true, Ordering::Relaxed);
+            })
+        };
+        let mut koil = Koil::default();
+        match koil.open_until(&big, Settings::default(), stop) {
+            Ok(()) => assert_eq!(3000, koil.listing().len()),
+            result => assert!(interrupted(result)),
+        }
+        stopper.join().unwrap();
+    }
+}
+
 #[test]
 fn test_open_with() {
     let mut koil = test_koil();

@@ -1342,6 +1342,57 @@ fn test_copy_now() {
     assert_eq!(before, snapshot(temp.path()));
 }
 
+/// Thousands of copies can be made at once, each found by its path, with the new dirs they go in
+/// and the copies of a dir they go in, each once
+#[test]
+fn test_create_steps_of_many() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    for i in 0..1000 {
+        fs::write(root.join(format!("{i:04}")), "").unwrap();
+    }
+    fs::create_dir(root.join("dir")).unwrap();
+    let mut koil = temp_koil(&temp);
+    let (dir, file) = (id(&koil, "dir"), |i: usize| format!("{i:04}"));
+    // each file is copied into `new/` and into `dir/`, which is copied twice
+    let mut entries = koil.listing();
+    entries.extend([with_id(dir, "dir2/"), with_id(dir, "dir3/")]);
+    for i in 0..1000 {
+        let file_id = id(&koil, &file(i));
+        entries.push(with_id(file_id, &format!("new/{}", file(i))));
+        entries.push(with_id(file_id, &format!("dir/{}", file(i))));
+    }
+    entries.push(without_id("other"));
+    koil.update(&entries).unwrap();
+
+    let copies =
+        |to: &str| -> Vec<PathBuf> { (0..1000).map(|i| root.join(to).join(file(i))).collect() };
+    let sorted = |paths: &[PathBuf]| {
+        let mut steps = koil.create_steps(paths).unwrap();
+        steps.sort();
+        steps
+    };
+    let copy_of =
+        |to: &str, i: usize| Action::Copy(root.join(file(i)), root.join(to).join(file(i)));
+    let mut expected: Vec<Action> = (0..1000).map(|i| copy_of("new", i)).collect();
+    expected.push(Action::CreateDir(root.join("new")));
+    expected.sort();
+    assert_eq!(expected, sorted(&copies("new")));
+    let mut expected: Vec<Action> = (0..1000).map(|i| copy_of("dir", i)).collect();
+    expected.extend(["dir2", "dir3"].map(|to| Action::Copy(root.join("dir"), root.join(to))));
+    expected.sort();
+    assert_eq!(expected, sorted(&copies("dir")));
+    // one that is not made fails them all
+    let mut paths = copies("new");
+    paths.push(root.join("0000"));
+    let result = koil.create_steps(&paths);
+    assert!(matches!(result, Err(KoilError::NotNew(path)) if path == root.join("0000")));
+
+    assert_eq!(1001, koil.create_now(&copies("new")).unwrap().changes);
+    assert!(copies("new").iter().all(|path| path.exists()));
+    assert_eq!(1000 + 2 + 1, koil.changes().len());
+}
+
 #[test]
 fn test_copy_dir_now() {
     let temp = test_temp_dir();

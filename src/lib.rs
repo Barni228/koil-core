@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf, is_separator};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use std::{fmt, io};
 use typed_builder::TypedBuilder;
@@ -297,6 +299,11 @@ pub struct Koil {
     /// [`Koil::current_dir`] and every dir it is in, as they were on disk when it was read, so
     /// [`Koil::sync`] can follow it when one of them is renamed or moved
     dirs_seen: Vec<(PathBuf, FileKey)>,
+
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
+    /// What stops reading the open dir, while [`Koil::open_until`] opens it
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Koil {
@@ -352,6 +359,26 @@ impl Koil {
         self.atomically(|koil| {
             koil.settings = settings;
             koil.open_in_place(location.as_ref())
+        })
+    }
+
+    /// [`Koil::open_with`], until `stop` is set (from another thread): then it fails with an
+    /// [`io::ErrorKind::Interrupted`] soon after, as a dir of 260,000 files takes seconds to
+    /// read. What the system is asked for is waited for (a share whose server is gone)
+    /// A frontend can show what is in a dir with it while user is on it, and stop once it
+    /// shows something else
+    pub fn open_until<P: AsRef<Path>>(
+        &mut self,
+        location: P,
+        settings: Settings,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), OpenError> {
+        self.atomically(|koil| {
+            koil.settings = settings;
+            koil.stop = Some(stop);
+            koil.open_in_place(location.as_ref())?;
+            koil.stop = None;
+            Ok(())
         })
     }
 
@@ -623,16 +650,23 @@ impl Koil {
         let (actions, needs): (Vec<Action>, Vec<Vec<usize>>) = (self.changes().into_iter())
             .map(|c| (c.action, c.needs))
             .unzip();
+        // found by their paths, as there can be thousands of them (comparing each of `paths` with
+        // every action took 0.75 s for 2,000 copies): what makes each path, and the copies of
+        // each dir
+        let mut makes: HashMap<&Path, usize> = HashMap::new();
+        let mut copies: HashMap<&Path, Vec<usize>> = HashMap::new();
+        for (i, action) in actions.iter().enumerate() {
+            if let Action::CreateFile(p) | Action::CreateDir(p) | Action::Copy(_, p) = action {
+                makes.entry(p).or_insert(i);
+            }
+            if let Action::Copy(source, _) = action {
+                copies.entry(source).or_default().push(i);
+            }
+        }
         let mut picked = vec![false; actions.len()];
         for path in paths {
             let path = path.as_ref();
-            let makes = |action: &Action| match action {
-                Action::CreateFile(p) | Action::CreateDir(p) | Action::Copy(_, p) => p == path,
-                _ => false,
-            };
-            let first = (actions.iter())
-                .position(makes)
-                .ok_or_else(|| KoilError::NotNew(path.to_path_buf()))?;
+            let first = *(makes.get(path)).ok_or_else(|| KoilError::NotNew(path.to_path_buf()))?;
             let mut stack = vec![first];
             while let Some(i) = stack.pop() {
                 if picked[i] {
@@ -643,12 +677,11 @@ impl Koil {
                 }
                 picked[i] = true;
                 stack.extend(&needs[i]);
-                let Some(made) = actions[i].creates() else {
-                    continue;
-                };
-                // the copies of a dir it goes in, which applying runs first
-                let copied = |a: &Action| matches!(a, Action::Copy(s, _) if made != s.as_path() && made.starts_with(s));
-                stack.extend((0..actions.len()).filter(|&j| copied(&actions[j])));
+                // the copies of a dir it goes in, which applying runs first (once: then they are
+                // picked, or about to be)
+                let made = actions[i].creates().into_iter();
+                let dirs = made.flat_map(|made| made.ancestors().skip(1));
+                stack.extend(dirs.filter_map(|dir| copies.remove(dir)).flatten());
             }
         }
         // in the order they run
@@ -1390,6 +1423,18 @@ impl Koil {
             return drive_name(path).unwrap_or_else(|| path.to_path_buf());
         }
         with_slashes(path.strip_prefix(&self.current_dir).unwrap())
+    }
+
+    /// Fails once what is being opened is to stop (see [`Koil::open_until`])
+    pub(crate) fn check_stopped(&self) -> io::Result<()> {
+        match self.stopped() {
+            true => Err(io::ErrorKind::Interrupted.into()),
+            false => Ok(()),
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        (self.stop.as_ref()).is_some_and(|stop| stop.load(Ordering::Relaxed))
     }
 
     /// What decides which entries the listing shows (not [`Settings::regex`], which only
