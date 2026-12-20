@@ -2480,6 +2480,90 @@ fn test_pattern_over_limit_on_reopen() {
     assert_eq!(canonical, koil.current_dir());
 }
 
+// ── smart case ───────────────────────────────────────────────────────────────
+
+#[test]
+fn test_glob_smart_case() {
+    let temp = tempfile::tempdir().unwrap();
+    for file in ["README.md", "readme.txt", "Docs/API.md", ".ENV", "ЗВІТ.txt"] {
+        let path = temp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let listed = |glob: &str| names(&temp_koil(&temp, Settings::default(), glob));
+    // case is ignored without an uppercase letter
+    assert_eq!(["README.md", "readme.txt"], listed("*readme*")[..]);
+    assert_eq!(["README.md", "readme.txt"], listed("[p-s]eadme*")[..]);
+    assert_eq!(["Docs/API.md"], listed("{docs,src}/*.md")[..]);
+    assert_eq!(["Docs/"], listed("doc*/")[..]);
+    // also not in ASCII, and in what hidden entries it shows
+    assert_eq!(["ЗВІТ.txt"], listed("*звіт*")[..]);
+    assert_eq!([".ENV"], listed("**/.env")[..]);
+    // with one, it is not, wherever it is
+    assert_eq!(["README.md"], listed("*README*")[..]);
+    assert_eq!(["README.md"], listed("R*")[..]);
+    assert_eq!(["README.md"], listed("[A-R]*.md")[..]);
+    assert_eq!(Vec::<String>::new(), listed("*Readme*"));
+    assert_eq!(Vec::<String>::new(), listed("**/.Env"));
+}
+
+#[test]
+fn test_regex_smart_case() {
+    let temp = tempfile::tempdir().unwrap();
+    for file in ["README.md", "readme.txt", "ЗВІТ.txt", "K-k"] {
+        fs::write(temp.path().join(file), "").unwrap();
+    }
+    let listed = |regex: &str| regex_names(temp.path(), regex);
+    let both = ["README.md", "readme.txt"];
+    assert_eq!(both, listed("readme,*")[..]);
+    assert_eq!(["ЗВІТ.txt"], listed("звіт,*")[..]);
+    assert_eq!(["README.md"], listed("README,*")[..]);
+    assert_eq!(["README.md"], listed("[R],*")[..]);
+    // it can say it itself
+    assert_eq!(["readme.txt"], listed("(?-i)readme,*")[..]);
+    assert_eq!(both, listed("(?i)README,*")[..]);
+    // an escape's letters, and a group's name, are not uppercase ones
+    for regex in [
+        r"readme\S+",
+        r"read\x6De\W\w+",
+        r"readme\P{Nd}+",
+        r"readme\PN+",
+        r"(?<Name>readme)\W\D+",
+        r"(?P<Name>readme)\W\D+",
+    ] {
+        assert_eq!(both, listed(regex)[..], "{regex}");
+    }
+    // and what looks back ignores case too
+    assert_eq!(["K-k"], listed(r"(k)-\1")[..]);
+    assert_eq!(["K-k"], listed(r"(?<Name>k)-\k<Name>")[..]);
+    assert!(listed(r"(?-i)(K)-\1").is_empty());
+}
+
+#[test]
+fn test_glob_smart_case_skips_dirs() {
+    let view = |glob: &str| View {
+        base: "/base".into(),
+        matcher: Some(Pattern::Glob(glob.into()).matcher().unwrap()),
+    };
+    let skips = |glob: &str, dir: &str| {
+        Prune::new(&view(glob))
+            .unwrap()
+            .skips_inside(Path::new(dir))
+    };
+    assert!(!skips("{src,lib}/*.rs", "/base/SRC"));
+    assert!(skips("{src,lib}/*.rs", "/base/Other"));
+    assert!(skips("{Src,lib}/*.rs", "/base/SRC"));
+
+    let skips = |regex: &str, dir: &str| {
+        Prune::new(&regex_view(regex))
+            .unwrap()
+            .skips_inside(Path::new(dir))
+    };
+    assert!(!skips(r"(src|lib)/,*\.rs", "/base/SRC"));
+    assert!(skips(r"(src|lib)/,*\.rs", "/base/Other"));
+    assert!(skips(r"(Src|lib)/,*\.rs", "/base/SRC"));
+}
+
 // ── gitignore ────────────────────────────────────────────────────────────────
 
 /// A temp dir, with a `.gitignore` that ignores `target/` and `*.log`, and:

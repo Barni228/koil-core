@@ -85,6 +85,9 @@ temporary name.
   Names are shown relative to the base dir. Dirs that nothing inside can match
   are never searched, and a pattern that matches or has to search too much (`Limits`) stops
   early, instead of reading every path.
+- **Smart case.** A pattern ignores case unless it has an uppercase letter, so `**/*readme*`
+  finds `README.md`. In a regex, the letters of an escape (`\S`) do not count, and `(?-i)`
+  or `(?i)` says it itself.
 - **Globs match dirs with their `/`.** A dir is matched as it is listed, with a `/` after
   it, so unlike in a shell, `*` matches only files, `*/` only dirs, and `{*,*/}` both. As
   in a shell, a wildcard never matches a hidden name, but a part that starts with a `.`

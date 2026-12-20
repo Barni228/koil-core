@@ -329,6 +329,7 @@ impl Koil {
     /// Only `/` separates, also on Windows: a plain path with `\` (like one pasted from
     /// Windows) opens, and [`Koil::location`] then shows it with `/`, but in a pattern `\` is
     /// an escape, as everywhere else (so `C:\src\*.rs` is not the glob `*.rs` in `src`)
+    /// It ignores case unless it has an uppercase letter (see [`Pattern`])
     /// A pattern fails with [`OverLimit`] if it matches or has to search more paths than
     /// [`Limits`] allow, dirs that nothing inside can match are never searched
     /// A path that is a dir is always opened as a dir, even if its name looks like a pattern

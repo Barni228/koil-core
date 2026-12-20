@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// How much opening a pattern can read, so one that matches too much (like `.*` in a home dir)
 /// stops early, instead of reading every path, and the listing stays short enough to edit
@@ -63,10 +63,14 @@ impl Limits {
 pub enum Pattern {
     /// Like `**/*.rs`, where `*` never matches `/`, and `\*` is a `*` (also on Windows, where
     /// a pattern's parts are split only at `/`)
+    /// Case is ignored unless it has an uppercase letter, like vim's `smartcase`: `*readme*`
+    /// matches `README.md`, and `*README*` does not match `readme.md`
     Glob(String),
     /// Like `src/.*\.rs`, which must match the whole path
     /// `,` means any character except `/` (like `.`, but within one dir), and `\,` is a `,`
     /// It can look around and back, like `,*(?<!\.min)\.js` or `(,+)-\1` (see `fancy-regex`)
+    /// Case is ignored as for a glob, unless it says itself (`(?-i)`, `(?i)`); the letters of
+    /// an escape (`\S`, `\p{Lu}`) and of a group's name are not uppercase ones
     Regex(String),
 }
 
@@ -88,11 +92,15 @@ impl Pattern {
                 if let Some(name) = posix_class(glob) {
                     return Err(invalid(GlobError::PosixClass(name)));
                 }
-                let (rest, slash) = split_slash(glob);
-                glob_builder(rest)
+                let (rest, dirs_only) = split_slash(glob);
+                let compiled = glob_builder(rest)
                     .build()
-                    .map(|g| Matcher::Glob(g.compile_matcher(), slash))
-                    .map_err(|source| invalid(source.into()))
+                    .map_err(|source| invalid(source.into()))?;
+                Ok(Matcher::Glob {
+                    glob: compiled.compile_matcher(),
+                    dirs_only,
+                    any_case: ignores_case(glob),
+                })
             }
             Pattern::Regex(regex) => {
                 let invalid = |source| OpenError::InvalidRegex {
@@ -101,8 +109,13 @@ impl Pattern {
                 };
                 // checked as it was written first, so errors point at what user wrote
                 Regex::new(regex).map_err(invalid)?;
+                let flags = if regex_ignores_case(regex) {
+                    "(?i)"
+                } else {
+                    ""
+                };
                 // the whole path must match
-                let whole = format!("^(?:{})$", expand_commas(regex));
+                let whole = format!("{flags}^(?:{})$", expand_commas(regex));
                 RegexMatcher::new(&whole)
                     .map(Matcher::Regex)
                     .map_err(invalid)
@@ -151,31 +164,48 @@ pub(crate) struct TooSlow;
 /// A compiled [`Pattern`]
 #[derive(Clone)]
 pub(crate) enum Matcher {
-    /// The glob without its trailing `/`, and whether it had one
-    Glob(GlobMatcher, bool),
+    Glob {
+        /// The glob without its trailing `/`
+        glob: GlobMatcher,
+        /// Whether it had a trailing `/`, so it matches only dirs
+        dirs_only: bool,
+        /// See [`ignores_case`]
+        any_case: bool,
+    },
     Regex(RegexMatcher),
 }
 
 impl Matcher {
-    /// Whether `path`, relative to the base dir, matches (see [`match_text`])
+    /// Whether `path`, relative to the base dir, matches (see [`Matcher::text`])
     fn is_match(&self, path: &Path, is_dir: bool) -> Result<bool, TooSlow> {
-        let text = match_text(path, is_dir);
+        let text = self.text(path, is_dir);
         match self {
-            Matcher::Glob(glob, true) => {
-                Ok(text.strip_suffix('/').is_some_and(|t| glob.is_match(t)))
-            }
-            Matcher::Glob(glob, false) => Ok(glob.is_match(&text)),
+            Matcher::Glob {
+                glob,
+                dirs_only: true,
+                ..
+            } => Ok(text.strip_suffix('/').is_some_and(|t| glob.is_match(t))),
+            Matcher::Glob { glob, .. } => Ok(glob.is_match(&text)),
             Matcher::Regex(regex) => regex.is_match(&text),
         }
     }
 
-    /// A regex that matches all that [`Matcher::is_match`] does (and for a regex that looks
-    /// around, more, see [`RegexMatcher::loose`]), as a DFA, `None` if it would be too big, or
-    /// there is no such regex
+    /// The [`match_text`] of `path`, in lowercase if case is ignored
+    fn text(&self, path: &Path, is_dir: bool) -> String {
+        let text = match_text(path, is_dir);
+        match self {
+            Matcher::Glob { any_case: true, .. } => text.to_lowercase(),
+            _ => text,
+        }
+    }
+
+    /// A regex that matches the [`Matcher::text`] of all that [`Matcher::is_match`] does (and
+    /// for a regex that looks around, more, see [`RegexMatcher::loose`]), as a DFA, `None` if
+    /// it would be too big, or there is no such regex
     fn dfa(&self) -> Option<dense::DFA<Vec<u32>>> {
         // a glob is matched as bytes, where `.` also matches a new line, like globset does
         let (regex, glob) = match self {
-            Matcher::Glob(glob, _) => (glob.glob().regex(), true),
+            Matcher::Glob { glob, .. } => (glob.glob().regex(), true),
             Matcher::Regex(regex) => (regex.loose.as_deref()?, false),
         };
         let size = Some(DFA_SIZE_LIMIT);
@@ -432,6 +462,27 @@ fn split_slash(glob: &str) -> (&str, bool) {
     }
 }
 
+/// Whether `glob` ignores case (see [`Pattern::Glob`]), so it is matched against text in
+/// lowercase: globset's own way ignores it only for ASCII
+fn ignores_case(glob: &str) -> bool {
+    glob.to_lowercase() == glob
+}
+
+/// Whether `regex` ignores case (see [`Pattern::Regex`]), as a frontend's search does in text
+fn regex_ignores_case(regex: &str) -> bool {
+    /// What has letters that are not text to match: an escape, with what it takes (`\x4A`,
+    /// `\p{Lu}`, `\k<Name>`), a group's name (`(?<Name>`), and a verb (`(*FAIL)`)
+    static NOT_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?s)\\(?:x\{[0-9a-fA-F]*\}?|x[0-9a-fA-F]{0,2}|[uU]\{?[0-9a-fA-F]*\}?",
+            r"|[pP]\{[^}]*\}?|[pP].?|[kg]\{[^}]*\}?|[kg]<[^>]*>?|[kg]'[^']*'?|.)",
+            r"|\(\?P?[<'][A-Za-z_]\w*[>']|\(\?P[=>]\w*|\(\*[A-Z_]+",
+        ))
+        .expect("it is valid")
+    });
+    ignores_case(&NOT_TEXT.replace_all(regex, ""))
+}
+
 /// A builder of `glob` as koil reads globs
 fn glob_builder(glob: &str) -> GlobBuilder<'_> {
     let mut builder = GlobBuilder::new(glob);
@@ -584,6 +635,8 @@ struct Dots {
     globs: Vec<Vec<DotPart>>,
     /// Whether the glob ends with a `/`, so it matches only dirs (see [`split_slash`])
     slash: bool,
+    /// See [`ignores_case`]
+    any_case: bool,
 }
 
 /// A part of a glob between `/`
@@ -605,7 +658,11 @@ impl Dots {
             .map(|pieces| Dots::parts(pieces))
             .collect::<Option<_>>()?;
         let has_dot = (globs.iter().flatten()).any(|part| matches!(part, DotPart::Name(_, true)));
-        has_dot.then_some(Dots { globs, slash })
+        has_dot.then_some(Dots {
+            globs,
+            slash,
+            any_case: ignores_case(glob),
+        })
     }
 
     /// The parts of a glob without braces, `None` if a class has a `/` in it
@@ -645,15 +702,18 @@ impl Dots {
         if !path.components().any(is_hidden) {
             return (true, true);
         }
-        let mut names: Vec<_> = (path.components())
-            .map(|c| c.as_os_str().to_string_lossy())
+        let mut names: Vec<String> = (path.components())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
+        if self.any_case {
+            names = names.iter().map(|name| name.to_lowercase()).collect();
+        }
         let enters = is_dir
             && (self.globs.iter())
                 .any(|parts| Dots::states(parts, &names)[..parts.len()].contains(&true));
         // as for [`match_text`], a dir has a `/` after it, which a `*` matches with nothing
         if is_dir && !self.slash {
-            names.push("".into());
+            names.push(String::new());
         }
         let shows = (is_dir || !self.slash)
             && (self.globs.iter()).any(|parts| Dots::states(parts, &names)[parts.len()]);
@@ -661,7 +721,7 @@ impl Dots {
     }
 
     /// Which of `parts` can come next after `names` (`parts.len()` if they all matched)
-    fn states(parts: &[DotPart], names: &[impl AsRef<str>]) -> Vec<bool> {
+    fn states(parts: &[DotPart], names: &[String]) -> Vec<bool> {
         // a `**` can match no dirs, so the part after it can come next too
         let past_dirs = |states: &mut Vec<bool>| {
             for (i, part) in parts.iter().enumerate() {
@@ -674,7 +734,6 @@ impl Dots {
         states[0] = true;
         past_dirs(&mut states);
         for name in names {
-            let name = name.as_ref();
             let hidden = is_hidden(name);
             let mut next = vec![false; parts.len() + 1];
             for (i, part) in parts.iter().enumerate().filter(|&(i, _)| states[i]) {
@@ -713,6 +772,7 @@ fn hidden_attribute(_item: &ignore::DirEntry) -> bool {
 pub(crate) struct Prune {
     /// The base dir of the pattern
     base: PathBuf,
+    matcher: Matcher,
     /// [`Matcher::dfa`], which tells when no text that starts with a dir's can match
     dfa: dense::DFA<Vec<u32>>,
 }
@@ -720,9 +780,11 @@ pub(crate) struct Prune {
 impl Prune {
     /// `None` without a pattern, or if its DFA would be too big, then every dir is entered
     pub(crate) fn new(view: &View) -> Option<Prune> {
+        let matcher = view.matcher.as_ref()?;
         Some(Prune {
             base: view.base.clone(),
-            dfa: view.matcher.as_ref()?.dfa()?,
+            dfa: matcher.dfa()?,
+            matcher: matcher.clone(),
         })
     }
 
@@ -732,7 +794,7 @@ impl Prune {
             return false;
         };
         // the text of every path inside is the dir's (its `/` included), and then more
-        let text = match_text(path, true);
+        let text = self.matcher.text(path, true);
         let input = Input::new(&text).anchored(Anchored::Yes);
         let Ok(mut state) = self.dfa.start_state_forward(&input) else {
             return false;
