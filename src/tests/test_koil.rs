@@ -2247,7 +2247,7 @@ fn test_regex_backreference() {
 fn regex_view(pattern: &str) -> View {
     View {
         base: "/base".into(),
-        matcher: Some(Pattern::Regex(pattern.into()).matcher().unwrap()),
+        matcher: Some(Pattern::Regex(pattern.into()).matcher(&[]).unwrap()),
     }
 }
 
@@ -2641,7 +2641,7 @@ fn test_regex_smart_case() {
 fn test_glob_smart_case_skips_dirs() {
     let view = |glob: &str| View {
         base: "/base".into(),
-        matcher: Some(Pattern::Glob(glob.into()).matcher().unwrap()),
+        matcher: Some(Pattern::Glob(glob.into()).matcher(&[]).unwrap()),
     };
     let skips = |glob: &str, dir: &str| {
         Prune::new(&view(glob))

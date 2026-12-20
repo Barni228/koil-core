@@ -1,6 +1,7 @@
 //! The order of the listing (see [`Sort`]), and what is on disk that it can be sorted by
 
-use crate::{Entry, Id, Koil, Settings, is_hidden};
+use crate::find::{Find, Rank};
+use crate::{Entry, Id, Koil, Pattern, Settings, is_hidden};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
@@ -60,12 +61,21 @@ pub enum SortBy {
     Created,
     /// Last accessed first, as the filesystem keeps it (many only now and then)
     Accessed,
+    /// What the words of a [`Pattern::Find`] find best first, dirs and files together: the name
+    /// that is its last word, then one that is it without its extension, then one with it as a
+    /// whole word, at the start of one, and anywhere, each by its other words, then the one in
+    /// fewer dirs, and the shorter name. One with only whole names to find (`*.rs`), and
+    /// anything else that is open, is sorted by name
+    Match,
 }
 
 impl SortBy {
     /// Whether it sorts by something [`Koil::metadata`] has to read from disk
     pub fn reads_metadata(self) -> bool {
-        !matches!(self, SortBy::Name | SortBy::Natural | SortBy::Extension)
+        !matches!(
+            self,
+            SortBy::Name | SortBy::Natural | SortBy::Extension | SortBy::Match
+        )
     }
 
     /// How `a` (with `a_meta`) and `b` (with `b_meta`) compare by this alone, in its own
@@ -85,7 +95,7 @@ impl SortBy {
                 SortBy::Modified => since_epoch(meta.modified),
                 SortBy::Created => since_epoch(meta.created),
                 SortBy::Accessed => since_epoch(meta.accessed),
-                SortBy::Name | SortBy::Natural | SortBy::Extension => None,
+                _ => None,
             }
         };
         let extension = |e: &Entry| {
@@ -93,7 +103,7 @@ impl SortBy {
             extension.to_string_lossy().to_lowercase()
         };
         match self {
-            SortBy::Name => a.name.cmp(&b.name),
+            SortBy::Name | SortBy::Match => a.name.cmp(&b.name),
             SortBy::Natural => natural_order(&a.name.to_string_lossy(), &b.name.to_string_lossy()),
             SortBy::Extension => extension(a).cmp(&extension(b)),
             // the one with more entries, or the newer first, and `None` last
@@ -164,12 +174,16 @@ pub struct Metadata {
 
 impl Metadata {
     /// What `meta` (of `path`, the link itself for a link) says, how many entries a dir has
-    /// if `settings` sort by size (or size on disk), and the space it takes on disk if they
-    /// sort by that
-    pub(crate) fn new(path: &Path, meta: &fs::Metadata, settings: &Settings) -> Metadata {
+    /// (as `settings` show them) if the listing is sorted `by` size (or size on disk), and the
+    /// space it takes on disk if it is sorted by that
+    pub(crate) fn new(
+        path: &Path,
+        meta: &fs::Metadata,
+        by: SortBy,
+        settings: &Settings,
+    ) -> Metadata {
         let is_dir = meta.is_dir() || meta.file_type().is_symlink() && path.is_dir();
         let shown = |name: &OsStr| settings.show_hidden || !is_hidden(name);
-        let by = settings.sort.by;
         let entries = (is_dir && matches!(by, SortBy::Size | SortBy::Disk))
             .then(|| fs::read_dir(path).ok())
             .flatten()
@@ -188,9 +202,9 @@ impl Metadata {
     }
 
     /// What is at `path` on disk now
-    fn read(path: &Path, settings: &Settings) -> Option<Metadata> {
+    fn read(path: &Path, by: SortBy, settings: &Settings) -> Option<Metadata> {
         let meta = path.symlink_metadata().ok()?;
-        Some(Metadata::new(path, &meta, settings))
+        Some(Metadata::new(path, &meta, by, settings))
     }
 }
 
@@ -245,9 +259,27 @@ pub(crate) struct OnDisk {
     /// Only by [`SortBy::Size`] or [`SortBy::Disk`]: a file's own, or a dir's if a frontend
     /// gives it
     size: Option<u64>,
+    /// How well it is found, the same for all unless they are sorted by that (see
+    /// [`Koil::ranks`])
+    rank: Rank,
 }
 
 impl Koil {
+    /// The order of [`Koil::listing`] as it is open: [`Settings::find_sort`] for what words
+    /// find, else [`Settings::sort`]
+    pub fn sort(&self) -> Sort {
+        match &self.pattern {
+            Some(Pattern::Find(_)) => self.settings.find_sort,
+            _ => self.settings.sort,
+        }
+    }
+
+    /// The words that the listing is sorted by how well they find it, if it is (see
+    /// [`SortBy::Match`])
+    pub(crate) fn ranks(&self) -> Option<Find> {
+        let find = self.pattern.as_ref()?.find()?;
+        (self.sort().by == SortBy::Match).then_some(find)
+    }
     /// Where [`Koil::listing`] lists `a` against `b` (see [`Sort`]), so a frontend can put an
     /// entry where the listing would have it, like one that [`Koil::sync`] adds
     pub fn compare(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
@@ -273,7 +305,7 @@ impl Koil {
         let index = self.index_of(id)?;
         match self.seen.get(&index) {
             Some(seen) if self.current_listing.contains(&index) => Some(seen.meta),
-            _ => Metadata::read(&self.ids[index], &self.settings),
+            _ => Metadata::read(&self.ids[index], self.sort().by, &self.settings),
         }
     }
 
@@ -284,9 +316,13 @@ impl Koil {
         entry: &Entry,
         dir_size: impl Fn(&Path) -> Option<u64>,
     ) -> OnDisk {
-        let by = self.settings.sort.by;
+        let by = self.sort().by;
         let Some(id) = entry.id.filter(|_| by.reads_metadata()) else {
-            return OnDisk::default();
+            let rank = self.ranks().map(|find| find.rank(&entry.name));
+            return OnDisk {
+                rank: rank.unwrap_or_default(),
+                ..OnDisk::default()
+            };
         };
         let meta = self.metadata(id);
         let is_dir = meta.map_or(entry.is_dir, |meta| meta.is_dir);
@@ -296,7 +332,11 @@ impl Koil {
             SortBy::Disk => meta.and_then(|meta| meta.disk_size),
             _ => None,
         };
-        OnDisk { meta, size }
+        OnDisk {
+            meta,
+            size,
+            rank: Rank::default(),
+        }
     }
 
     /// See [`Koil::compare_with`], where `a_disk` and `b_disk` are what [`Koil::on_disk_of`]
@@ -312,7 +352,10 @@ impl Koil {
             by,
             reverse,
             dirs_first,
-        } = self.settings.sort;
+        } = self.sort();
+        // what words find best is first, whatever it is
+        let finds = matches!(self.pattern, Some(Pattern::Find(_)));
+        let dirs_first = dirs_first && !(finds && by == SortBy::Match);
         let group = |e: &Entry| match e.id {
             Some(_) if e.is_dir && dirs_first => 0,
             Some(_) => 1,
@@ -327,6 +370,7 @@ impl Koil {
             // the biggest first, and what is not known (or not sorted by) last
             let order = (b_disk.size.cmp(&a_disk.size))
                 .then_with(|| kind(a).cmp(&kind(b)))
+                .then_with(|| a_disk.rank.cmp(&b_disk.rank))
                 .then_with(|| by.compare(a, a_disk.meta.as_ref(), b, b_disk.meta.as_ref()))
                 .then_with(|| a.name.cmp(&b.name));
             match reverse {

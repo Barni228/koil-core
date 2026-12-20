@@ -127,11 +127,11 @@ impl Koil {
     /// each drive, and what is there only if the listing is sorted by it, as reading a
     /// network drive that can not be reached can take long
     pub(crate) fn read_drives(&self) -> Walked {
-        let reads = self.settings.sort.by.reads_metadata();
+        let reads = self.sort().by.reads_metadata();
         (drives().into_iter())
             .map(|root| {
                 let meta = reads.then(|| fs::metadata(&root).ok()).flatten();
-                let seen = meta.map(|meta| Seen::new(&root, &meta, &self.settings));
+                let seen = meta.map(|meta| Seen::new(&root, &meta, self.sort().by, &self.settings));
                 (root, seen)
             })
             .collect()

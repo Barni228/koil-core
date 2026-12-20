@@ -2,7 +2,9 @@
 
 use crate::apply::Undo;
 use crate::pattern::{LeftOut, Prune, View};
-use crate::{Entry, Id, Koil, Metadata, Settings, Warning, on_disk, rebase, to_id, with_slashes};
+use crate::{
+    Entry, Id, Koil, Metadata, Settings, SortBy, Warning, on_disk, rebase, to_id, with_slashes,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,11 +57,11 @@ pub(crate) struct Seen {
 
 impl Seen {
     /// What is at `path`, whose metadata (of the link itself, for a link) is `meta`, read for
-    /// a listing shown with `settings`
-    pub(crate) fn new(path: &Path, meta: &fs::Metadata, settings: &Settings) -> Seen {
+    /// a listing shown with `settings`, sorted by `by`
+    pub(crate) fn new(path: &Path, meta: &fs::Metadata, by: SortBy, settings: &Settings) -> Seen {
         Seen {
             key: FileKey::of(meta),
-            meta: Metadata::new(path, meta, settings),
+            meta: Metadata::new(path, meta, by, settings),
         }
     }
 }

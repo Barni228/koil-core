@@ -1,0 +1,581 @@
+use super::*;
+use std::time::Duration;
+use tempfile::TempDir;
+
+/// A temp dir with empty `files` and the dirs they are in (a trailing `/` marks a dir), and
+/// its path as koil reads it
+fn dir_with(files: &[&str]) -> (TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    for file in files {
+        let path = root.join(file);
+        if file.ends_with('/') {
+            fs::create_dir_all(path).unwrap();
+            continue;
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    (tmp, root)
+}
+
+/// The names in `entries`, in order, with `/` after a dir's
+fn names_of(entries: Vec<Entry>) -> Vec<String> {
+    let name = |e: Entry| format!("{}{}", e.name.display(), if e.is_dir { "/" } else { "" });
+    entries.into_iter().map(name).collect()
+}
+
+/// What `words` find in `dir`, in order
+fn found(dir: &Path, words: &str) -> Vec<String> {
+    let mut koil = Koil::default();
+    koil.find(dir, words).unwrap();
+    names_of(koil.listing())
+}
+
+/// The regex of `words`
+fn regex_of(words: &str) -> String {
+    regex_of_skipping(words, &[])
+}
+
+/// The regex of `words`, without the names in `skip`
+fn regex_of_skipping(words: &str, skip: &[&str]) -> String {
+    let skip: Vec<String> = skip.iter().map(|name| name.to_string()).collect();
+    Pattern::Find(words.into()).to_regex(&skip).unwrap()
+}
+
+#[test]
+fn test_find_best_first() {
+    let (_tmp, root) = dir_with(&[
+        "a/awordwithbobinside",
+        "a/bob/",
+        "bobcat",
+        "c/d/e/bob",
+        "kabobs/",
+        "my-bob-notes",
+        "z/bob.txt",
+        "z/MyBobList",
+        "other",
+    ]);
+    assert_eq!(
+        found(&root, "bob"),
+        [
+            // the name, in fewer dirs first
+            "a/bob/",
+            "c/d/e/bob",
+            "z/bob.txt",
+            // a whole word, also one that starts with an uppercase letter
+            "my-bob-notes",
+            "z/MyBobList",
+            "bobcat",
+            // anywhere, where a dir is not before a file, but one in fewer dirs is
+            "kabobs/",
+            "a/awordwithbobinside",
+        ]
+    );
+}
+
+#[test]
+fn test_find_words() {
+    let files = [
+        "koil/src/listing.rs",
+        "koil/src/listing/",
+        "koil/list/other.rs",
+        "core/src/listing.rs",
+        "koil_list",
+        "list_koil",
+        "my file",
+        "myfile",
+        "-x",
+        "a*b",
+        "ab",
+    ];
+    // Windows has no `*` in names
+    let files = &files[..if cfg!(windows) { 9 } else { 11 }];
+    let (_tmp, root) = dir_with(files);
+    let finds = |words: &str, expected: &[&str]| {
+        let mut names = found(&root, words);
+        names.sort();
+        assert_eq!(names, expected, "{words}");
+    };
+    // the last word is in the name, the others before it
+    let lists = [
+        "koil/list/",
+        "koil/src/listing.rs",
+        "koil/src/listing/",
+        "koil_list",
+    ];
+    finds("koil list", &lists);
+    finds("  koil   list ", &lists);
+    // only dirs, and only in the name of a dir
+    finds("koil list/", &["koil/list/", "koil/src/listing/"]);
+    finds("koil/ list", &lists[..3]);
+    // whole names
+    finds(
+        "*.rs",
+        &[
+            "core/src/listing.rs",
+            "koil/list/other.rs",
+            "koil/src/listing.rs",
+        ],
+    );
+    finds("koil *.rs", &["koil/list/other.rs", "koil/src/listing.rs"]);
+    finds("l*g.rs koil", &[]);
+    finds("l*g.* core listing", &["core/src/listing.rs"]);
+    // the start of a name
+    finds(
+        "/list",
+        &[
+            "core/src/listing.rs",
+            "koil/list/",
+            "koil/src/listing.rs",
+            "koil/src/listing/",
+            "list_koil",
+        ],
+    );
+    finds(
+        "src/list",
+        &[
+            "core/src/listing.rs",
+            "koil/src/listing.rs",
+            "koil/src/listing/",
+        ],
+    );
+    finds(
+        "koil /list",
+        &["koil/list/", "koil/src/listing.rs", "koil/src/listing/"],
+    );
+    // quotes
+    finds("my file", &["my file", "myfile"]);
+    finds("\"my file\"", &["my file"]);
+    finds("\"my f", &["my file"]);
+    finds("\"-x\"", &["-x"]);
+    if !cfg!(windows) {
+        finds("\"a*b\"", &["a*b"]);
+        finds("a*b", &["a*b", "ab"]);
+    }
+    // nothing is written yet
+    finds("", &[]);
+    finds("-", &[]);
+    finds("\"\" -\"\"", &[]);
+}
+
+#[test]
+fn test_find_without() {
+    let (_tmp, root) = dir_with(&[
+        "target/bob",
+        "a/target/b/bob",
+        "a/targets/bob",
+        "bob/target",
+        "bob/bob.min.js",
+        "bob/bob.js",
+        "qt/bob",
+    ]);
+    // a whole name, and what is in it
+    assert_eq!(
+        found(&root, "bob -target"),
+        [
+            "bob/",
+            "qt/bob",
+            "a/targets/bob",
+            "bob/bob.js",
+            "bob/bob.min.js"
+        ]
+    );
+    assert_eq!(
+        found(&root, "-target bob -qt -*.min.js"),
+        ["bob/", "a/targets/bob", "bob/bob.js"]
+    );
+    assert_eq!(found(&root, "bob/ -a"), ["bob/"]);
+    // a name being written leaves out nothing yet
+    assert_eq!(found(&root, "bob -targ"), found(&root, "bob"));
+    // only a dir
+    assert_eq!(found(&root, "/target -a/"), ["target/", "bob/target"]);
+    assert_eq!(
+        found(&root, "/target -target/"),
+        ["bob/target", "a/targets/"]
+    );
+    // without any to find, it is everything else
+    let mut names = found(&root, "-target -a -qt -bob.*");
+    names.sort();
+    assert_eq!(names, ["bob/"]);
+}
+
+#[test]
+fn test_find_smart_case() {
+    let (_tmp, root) = dir_with(&["a/README.md", "b/readme.md", "c/ÉTÉ"]);
+    assert_eq!(found(&root, "readme"), ["a/README.md", "b/readme.md"]);
+    assert_eq!(found(&root, "README"), ["a/README.md"]);
+    assert_eq!(found(&root, "été"), ["c/ÉTÉ"]);
+    // a word without an uppercase letter still ignores it
+    assert_eq!(found(&root, "A README"), [""; 0]);
+    assert_eq!(found(&root, "a README"), ["a/README.md"]);
+    assert_eq!(found(&root, "README.MD"), [""; 0]);
+    assert_eq!(found(&root, "ÉTÉ c"), [""; 0]);
+    assert_eq!(found(&root, "c ÉTÉ"), ["c/ÉTÉ"]);
+}
+
+#[test]
+fn test_find_skip() {
+    let (_tmp, root) = dir_with(&[
+        "Backups/bob",
+        "a/node_modules/x/bob",
+        "a/bob",
+        "my_backups/bob",
+        "bob.tmp",
+    ]);
+    let names = |words: &str, skip: &[&str]| {
+        let mut koil = Koil::default();
+        let settings = Settings {
+            find_skip: skip.iter().map(|name| name.to_string()).collect(),
+            ..Settings::default()
+        };
+        koil.find_with(&root, words, settings).unwrap();
+        names_of(koil.listing())
+    };
+    let skip = ["backups", "node_modules/", "*.tmp", ""];
+    assert_eq!(names("bob", &skip), ["a/bob", "my_backups/bob"]);
+    // also where case counts for what is found
+    assert_eq!(names("Bob", &skip), [""; 0]);
+    assert_eq!(
+        regex_of_skipping("Bob", &skip[..1]),
+        "(?!(.*/)?(?i:backups)(/|$)).*Bob,*/?"
+    );
+    // one that is looked for is not left out, nor is one twice
+    assert_eq!(
+        names("backups/ bob", &skip),
+        ["Backups/bob", "my_backups/bob"]
+    );
+    assert_eq!(
+        regex_of_skipping("bob -backups", &skip[..1]),
+        regex_of("bob -backups")
+    );
+    // nothing is found yet, and a dir is listed whole
+    assert_eq!(names("", &skip), [""; 0]);
+    let mut koil = Koil::default();
+    koil.find(&root, "bob").unwrap();
+    assert_eq!(koil.listing().len(), 5);
+    let updated = koil
+        .update_and_open(
+            &koil.listing(),
+            Settings {
+                find_skip: vec!["backups".into()],
+                ..Settings::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(updated.moved);
+    assert_eq!(koil.listing().len(), 4);
+    koil.open(&root).unwrap();
+    assert_eq!(names_of(koil.listing())[0], "Backups/");
+}
+
+#[test]
+fn test_find_regex() {
+    for (words, regex) in [
+        ("bob", ".*bob,*/?"),
+        ("bob/", ".*bob,*/"),
+        ("koil list", ".*koil.*list,*/?"),
+        ("koil/ list", ".*koil,*/.*list,*/?"),
+        ("*.rs", r"(.*/)?,*\.rs/?"),
+        ("koil *.rs", r"(?=.*koil)(.*/)?,*\.rs/?"),
+        ("*.rs koil", r"(?=(.*/)?,*\.rs/?$).*koil,*/?"),
+        ("/bob", "(.*/)?bob,*/?"),
+        ("a /bob", ".*a.*/bob,*/?"),
+        ("a/ /bob", ".*a,*/(.*/)?bob,*/?"),
+        ("bob -qt", "(?!(.*/)?qt(/|$)).*bob,*/?"),
+        (
+            "bob -qt -target -x/",
+            "(?!(.*/)?(qt|target)(/|$))(?!(.*/)?x/).*bob,*/?",
+        ),
+        ("-qt", "(?!(.*/)?qt(/|$)).*"),
+        ("a,b 'c", r".*a\,b.*\'c,*/?"),
+        ("", "(?!)"),
+        // each word ignores case by itself
+        (
+            "README a -qt -Qt",
+            "(?!(.*/)?((?i:qt)|Qt)(/|$)).*README.*(?i:a),*/?",
+        ),
+    ] {
+        assert_eq!(regex_of(words), regex, "{words}");
+    }
+    assert_eq!(Pattern::Regex("a".into()).to_regex(&[]), None);
+    assert_eq!(Pattern::Glob("a".into()).to_regex(&[]), None);
+}
+
+/// The regex of words, written in a location, matches the same
+#[test]
+fn test_find_marks() {
+    fn marked<'a>(words: &str, path: &'a str) -> Vec<&'a str> {
+        let marks = Pattern::Find(words.into()).marks(path);
+        marks.into_iter().map(|mark| &path[mark]).collect()
+    }
+    // every match of each word, ignoring case unless the word has an uppercase letter
+    assert_eq!(
+        marked("koil list", "koil/src/Listing-koil.rs"),
+        ["koil", "List", "koil"]
+    );
+    assert_eq!(marked("Koil", "koil/Koil.rs"), ["Koil"]);
+    // overlapping ones together, in order
+    assert_eq!(marked("ab bc", "xabcx"), ["abc"]);
+    assert_eq!(marked("éb", "aÉBé"), ["ÉB"]);
+    // a whole name's text only in the last name, and a word's start at a name's
+    assert_eq!(marked("koil *.rs", "a.rs/koil.rs"), ["koil", ".rs"]);
+    assert_eq!(marked("*.rs", "a.rs/"), [".rs"]);
+    assert_eq!(marked("/bob", "bob/kabob/bobcat"), ["bob", "bob"]);
+    // nothing left out, nor of another kind
+    assert_eq!(marked("-bob", "bob"), [""; 0]);
+    assert!(Pattern::Glob("*bob*".into()).marks("bob").is_empty());
+}
+
+#[test]
+fn test_find_regex_in_location() {
+    let files = ["a/it's.txt", "a/its.txt", "b/a(1).rs", "b/a1.rs", "c/x,y"];
+    let (_tmp, root) = dir_with(&files);
+    let mut koil = Koil::builder()
+        .settings(Settings {
+            regex: true,
+            ..Settings::default()
+        })
+        .build();
+    for (words, expected) in [
+        ("it's", "a/it's.txt"),
+        ("b a(1) -c", "b/a(1).rs"),
+        ("x,y", "c/x,y"),
+    ] {
+        // where `\` is a separator, it does not escape the quote
+        if cfg!(windows) && words.contains('\'') {
+            continue;
+        }
+        assert_eq!(found(&root, words), [expected]);
+        let regex = regex_of(words);
+        koil.open(format!("{}/{regex}", with_slashes(&root).display()))
+            .unwrap();
+        assert!(matches!(koil.pattern(), Some(Pattern::Regex(_))));
+        assert_eq!(names_of(koil.listing()), [expected], "{regex}");
+    }
+}
+
+#[test]
+fn test_find_dir() {
+    let (_tmp, root) = dir_with(&["a/bob", "b/"]);
+    let words = "bob -target -\"x y\"";
+    // the regex setting is of no matter to words
+    for regex in [false, true] {
+        let mut koil = Koil::builder()
+            .settings(Settings {
+                regex,
+                ..Settings::default()
+            })
+            .build();
+        koil.find(&root, words).unwrap();
+        assert_eq!(koil.current_dir(), root);
+        assert_eq!(koil.pattern(), Some(&Pattern::Find(words.into())));
+        // it is found in its dir again
+        assert_eq!(koil.location(), with_slashes(&root));
+        assert_eq!(names_of(koil.listing()), ["a/bob"]);
+        // from the open dir, read as any dir
+        koil.find("b/../'a'", "bob").unwrap();
+        assert_eq!(koil.location(), with_slashes(&root.join("a")));
+        assert_eq!(names_of(koil.listing()), ["bob"]);
+        koil.find("..", "a/..").unwrap();
+        assert_eq!(koil.pattern(), Some(&Pattern::Find("a/..".into())));
+    }
+    let mut koil = Koil::default();
+    // the dir must be there, and be a dir
+    assert!(matches!(
+        koil.find(root.join("gone"), "bob"),
+        Err(OpenError::NotFound(dir)) if dir == root.join("gone")
+    ));
+    assert!(matches!(
+        koil.find(root.join("a/bob"), "bob"),
+        Err(OpenError::NotADirectory(_))
+    ));
+    assert!(matches!(
+        koil.find(root.join("*"), "bob"),
+        Err(OpenError::NotFound(dir)) if dir == root.join("*")
+    ));
+    // a location is never words to find
+    koil.open(&root).unwrap();
+    assert!(matches!(koil.open("find:bob"), Err(OpenError::NotFound(_))));
+    let pattern = koil.read_location("**/find:*", false).pattern;
+    assert_eq!(pattern, Some(Pattern::Glob("**/find:*".into())));
+}
+
+#[test]
+fn test_find_hidden() {
+    let (_tmp, root) = dir_with(&[
+        ".gitignore",
+        "a/.gitignore",
+        ".git/gitignore",
+        ".config/nvim/init.lua",
+        ".config/other",
+        "nvim",
+    ]);
+    // as in a glob, only what starts with a `.` is a hidden name
+    assert_eq!(found(&root, "gitignore"), [""; 0]);
+    assert_eq!(found(&root, ".gitignore"), [".gitignore", "a/.gitignore"]);
+    assert_eq!(found(&root, "nvim"), ["nvim"]);
+    assert_eq!(found(&root, ".config nvim"), [".config/nvim/"]);
+    assert_eq!(found(&root, ".config *.lua"), [".config/nvim/init.lua"]);
+    assert_eq!(
+        found(&root, ".git*"),
+        [".git/", ".gitignore", "a/.gitignore"]
+    );
+}
+
+#[test]
+fn test_find_skips_without() {
+    let view = |words: &str| View {
+        base: "/base".into(),
+        matcher: Some(Pattern::Find(words.into()).matcher(&[]).unwrap()),
+    };
+    let skips = |words: &str, dir: &str| {
+        let prune = Prune::new(&view(words)).unwrap();
+        prune.skips_inside(&Path::new("/base").join(dir))
+    };
+    for dir in ["target", "a/target", "qt", "Target/x"] {
+        assert!(skips("bob -target -qt/", dir), "{dir}");
+    }
+    for dir in ["targets", "a", "bob", "my_qt"] {
+        assert!(!skips("bob -target -qt/", dir), "{dir}");
+    }
+    // nothing to find
+    assert!(skips("", "a"));
+}
+
+#[test]
+fn test_find_sort() {
+    let (_tmp, root) = dir_with(&["a/xbob", "a/bob", "z/", "bob.txt"]);
+    let now = SystemTime::now();
+    for (i, name) in ["a/xbob", "a/bob", "bob.txt"].into_iter().enumerate() {
+        let file = fs::File::options().write(true).open(root.join(name));
+        let time = now - Duration::from_secs(60 * i as u64);
+        file.unwrap().set_modified(time).unwrap();
+    }
+    let by = |by| Sort {
+        by,
+        ..Sort::default()
+    };
+    let mut settings = Settings {
+        sort: by(SortBy::Natural),
+        ..Settings::default()
+    };
+    let mut koil = Koil::default();
+    koil.find_with(&root, "bob", settings.clone()).unwrap();
+    assert_eq!(koil.sort().by, SortBy::Match);
+    assert_eq!(names_of(koil.listing()), ["a/bob", "bob.txt", "a/xbob"]);
+    // where an entry goes is told the same
+    let entries = koil.listing();
+    assert!(koil.compare(&entries[0], &entries[1]).is_lt());
+
+    // sorted another way, only what words find is
+    settings.find_sort = by(SortBy::Modified);
+    koil.set_settings(settings.clone()).unwrap();
+    assert_eq!(names_of(koil.listing()), ["a/xbob", "a/bob", "bob.txt"]);
+    koil.open(&root).unwrap();
+    assert_eq!(koil.sort().by, SortBy::Natural);
+
+    // the worst first
+    settings.find_sort = Sort {
+        reverse: true,
+        ..by(SortBy::Match)
+    };
+    koil.find_with(&root, "bob", settings.clone()).unwrap();
+    assert_eq!(names_of(koil.listing()), ["a/xbob", "bob.txt", "a/bob"]);
+
+    // anything else by name
+    settings.sort = by(SortBy::Match);
+    koil.open_with(&root, settings).unwrap();
+    assert_eq!(names_of(koil.listing()), ["a/", "z/", "bob.txt"]);
+}
+
+#[test]
+fn test_find_preview() {
+    let files: Vec<String> = (0..30).map(|i| format!("d{}/bob{i:02}", i % 3)).collect();
+    let mut files: Vec<&str> = files.iter().map(String::as_str).collect();
+    files.extend(["d0/deep/bob", "other"]);
+    let (_tmp, root) = dir_with(&files);
+    let mut koil = Koil::builder()
+        .limits(Limits {
+            matches: 5,
+            ..Limits::default()
+        })
+        .build();
+    koil.open(&root).unwrap();
+    let before = koil.save_state();
+    let preview = |words: &str, settings: Settings, most| {
+        let stop = Arc::default();
+        koil.preview_find(&root, words, settings, most, stop)
+            .unwrap()
+    };
+    // more than can be opened, the best first
+    let found = preview("bob", Settings::default(), 3);
+    assert_eq!(found.count, 31);
+    assert!(found.entries.iter().all(|entry| entry.id.is_none()));
+    assert_eq!(
+        names_of(found.entries),
+        ["d0/deep/bob", "d0/bob00", "d0/bob03"]
+    );
+    assert!(koil.clone().find(&root, "bob").is_err());
+    // all of them, if they are fewer
+    let found = preview("bob 01", Settings::default(), 3);
+    assert_eq!(found.count, 1);
+    assert_eq!(names_of(found.entries), ["d1/bob01"]);
+    assert_eq!(preview("", Settings::default(), 3), Preview::default());
+    // sorted another way
+    let last = Settings {
+        find_sort: Sort {
+            by: SortBy::Name,
+            reverse: true,
+            ..Sort::default()
+        },
+        ..Settings::default()
+    };
+    let found = preview("bob", last, 2);
+    assert_eq!(found.count, 31);
+    assert_eq!(names_of(found.entries), ["d2/bob29", "d2/bob26"]);
+    // it is stopped, and koil is as it was
+    let stop = Arc::new(AtomicBool::new(true));
+    assert!(matches!(
+        koil.preview_find(&root, "bob", Settings::default(), 3, stop),
+        Err(OpenError::Io(error)) if error.kind() == io::ErrorKind::Interrupted
+    ));
+    assert_eq!(koil.save_state(), before);
+}
+
+/// What words find is edited as any listing, and followed on disk
+#[test]
+fn test_find_edit_and_sync() {
+    let (_tmp, root) = dir_with(&["a/bob", "b/bob.txt", "c"]);
+    let mut koil = Koil::default();
+    koil.find(&root, "bob").unwrap();
+    let mut entries = koil.listing();
+    entries[0].name = "a/alice".into();
+    koil.update(&entries).unwrap();
+    assert_eq!(
+        koil.compute_actions(),
+        [Action::Rename(root.join("a/bob"), root.join("a/alice"))]
+    );
+    // its new name is not found, but the change is kept
+    assert_eq!(names_of(koil.listing()), ["b/bob.txt"]);
+    koil.refresh().unwrap();
+    assert!(koil.watched().affects(&root.join("b/new_bob")));
+    fs::write(root.join("b/new_bob"), "").unwrap();
+    let synced = koil.sync(&koil.listing()).unwrap();
+    assert_eq!(
+        synced.edits,
+        [Edit::Add(with_id(id(&koil, "b/new_bob"), "b/new_bob"))]
+    );
+}
+
+/// A session saved before words could be found
+#[test]
+fn test_find_sort_in_old_state() {
+    let koil = Koil::default();
+    let mut state: serde_json::Value = serde_json::from_str(&koil.save_state()).unwrap();
+    let settings = state["settings"].as_object_mut().unwrap();
+    assert!(settings.remove("find_sort").is_some());
+    let koil = Koil::load_state(&state.to_string()).unwrap();
+    assert_eq!(koil.settings(), &Settings::default());
+}

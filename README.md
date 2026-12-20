@@ -86,6 +86,13 @@ temporary name.
   are never searched, also those that a regex rules out at its start
   (`(?!(.*/)?target/).*\.rs`), and a pattern that matches or has to search too much
   (`Limits`) stops early, instead of reading every path.
+- **Finding by words.** `find("~/src", "koil list -target")` lists what has `list` in its name,
+  after `koil` in its name or path, but nothing named `target`, nor in it, with the best
+  matches first (`SortBy::Match`): `bob`, then `bob.txt`, `my-bob` and `bobcat`. `bob/` is
+  only dirs, `*.rs` a whole name, and `"` quotes. `preview_find` gives the first matches and how
+  many there are without opening them, for a frontend to show as the words are typed, and
+  `Pattern::to_regex` the regex that matches the same. `Settings::find_skip` has names to
+  always leave out.
 - **Smart case.** A pattern ignores case unless it has an uppercase letter, so `**/*readme*`
   finds `README.md`. In a regex, the letters of an escape (`\S`) do not count, and `(?-i)`
   or `(?i)` says it itself.

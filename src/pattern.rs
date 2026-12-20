@@ -2,8 +2,9 @@
 //! they match
 
 use crate::drives::{is_drive_root, is_drives};
+use crate::find::Find;
 use crate::sync::Seen;
-use crate::{GlobError, Koil, OpenError, OverLimit, Settings, is_hidden};
+use crate::{GlobError, Koil, OpenError, OverLimit, Settings, SortBy, is_hidden};
 use fancy_regex::{Absent, Assertion, Expr, LookAround, Regex, RegexBuilder};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::{DirEntry, WalkBuilder, WalkState};
@@ -73,17 +74,51 @@ pub enum Pattern {
     /// Case is ignored as for a glob, unless it says itself (`(?-i)`, `(?i)`); the letters of
     /// an escape (`\S`, `\p{Lu}`) and of a group's name are not uppercase ones
     Regex(String),
+    /// Words to find files and dirs by, like `koil list -target` (see [`Koil::find`])
+    /// The last word is in the name, the others before it, in the name or in the dirs it is
+    /// in. A word with a `*` is the whole name (`*.rs`), one that ends with a `/` is in the
+    /// name of a dir, and one that starts with a `/` starts a name. A word after a `-` is a
+    /// whole name to leave out, with what is in it. A `"` quotes, so `"my file"` is one word,
+    /// and `"-x"` is not left out
+    /// Case is ignored as for a glob. A hidden entry that a word starting with a `.` finds
+    /// (`.gitignore`) is shown even while hidden entries are not. The best are first, see
+    /// [`SortBy::Match`](crate::SortBy::Match)
+    Find(String),
 }
 
 impl Pattern {
     /// The pattern, as it was written
     pub fn as_str(&self) -> &str {
         match self {
-            Pattern::Glob(p) | Pattern::Regex(p) => p,
+            Pattern::Glob(p) | Pattern::Regex(p) | Pattern::Find(p) => p,
         }
     }
 
-    pub(crate) fn matcher(&self) -> Result<Matcher, OpenError> {
+    /// The regex that matches what its words find, without what is in the names in `skip` (see
+    /// [`Settings::find_skip`]), `None` for another kind
+    /// A frontend can write it in a location in place of them, for what words can not say
+    pub fn to_regex(&self, skip: &[String]) -> Option<String> {
+        self.find().map(|find| find.skipping(skip).regex())
+    }
+
+    /// The parts of `path` (relative to the dir, as listed, with `/`) that its words are, as
+    /// byte ranges, in order and apart, for a frontend to show them, as a search shows what it
+    /// matches: every match of each word. None but for words to find
+    pub fn marks(&self, path: &str) -> Vec<std::ops::Range<usize>> {
+        self.find().map_or_else(Vec::new, |find| find.marks(path))
+    }
+
+    /// Its words, `None` for another kind
+    pub(crate) fn find(&self) -> Option<Find> {
+        match self {
+            Pattern::Find(words) => Some(Find::read(words)),
+            _ => None,
+        }
+    }
+
+    /// What matches its paths, where words do not find the names in `skip` (see
+    /// [`Settings::find_skip`])
+    pub(crate) fn matcher(&self, skip: &[String]) -> Result<Matcher, OpenError> {
         match self {
             Pattern::Glob(glob) => {
                 let invalid = |source| OpenError::InvalidGlob {
@@ -120,6 +155,9 @@ impl Pattern {
                 RegexMatcher::new(&whole)
                     .map(|regex| Matcher::Regex(regex.into()))
                     .map_err(invalid)
+            }
+            Pattern::Find(words) => {
+                Pattern::Regex(Find::read(words).skipping(skip).regex()).matcher(&[])
             }
         }
     }
@@ -311,6 +349,18 @@ fn ruled_out(expr: &Expr) -> Option<Regex> {
         match expr {
             Expr::Group(child) => return add(child, found),
             Expr::Alt(options) => return options.iter().for_each(|option| add(option, found)),
+            // `a(/|$)` is `a/` or `a$`, where only the first can be added
+            Expr::Concat(children) if has_assertion(expr) => {
+                if let Some((Expr::Group(last), before)) = children.split_last()
+                    && let Expr::Alt(options) = &**last
+                {
+                    for option in options {
+                        let children = before.iter().chain([option]).cloned().collect();
+                        add(&Expr::Concat(children), found);
+                    }
+                }
+                return;
+            }
             _ => {}
         }
         let mut loosener = Loosener::new(expr);
@@ -852,7 +902,7 @@ impl Library {
         let parts = match pattern {
             Pattern::Glob(glob) if !glob.contains("**") => return None,
             Pattern::Glob(glob) => GlobParts::new(glob).map(Arc::new),
-            Pattern::Regex(_) => None,
+            Pattern::Regex(_) | Pattern::Find(_) => None,
         };
         let names = path.strip_prefix(base).ok()?.components().count();
         Some(Library {
@@ -1111,9 +1161,12 @@ impl Koil {
             base: self.current_dir.clone(),
             hides,
             // a glob with a part that starts with a `.` shows the hidden entries that part
-            // matches
+            // matches, and so does a word to find
             dots: match &self.pattern {
                 Some(Pattern::Glob(glob)) if hides => Dots::new(glob).map(Arc::new),
+                Some(pattern) if hides => (pattern.find())
+                    .and_then(|find| Dots::new(&find.hidden_glob()?))
+                    .map(Arc::new),
                 _ => None,
             },
             library: match (&self.library, &self.pattern) {
@@ -1132,6 +1185,13 @@ impl Koil {
     /// are skipped, or if a pattern goes over [`Limits`], or once it is to stop (see
     /// [`Koil::until`])
     pub(crate) fn walk(&self, view: &View) -> Result<Walked, OpenError> {
+        let seen = self.seen_at(self.walk_items(view)?);
+        self.check_stopped()?;
+        Ok(seen)
+    }
+
+    /// [`Koil::walk`], without reading what is at each path
+    pub(crate) fn walk_items(&self, view: &View) -> Result<Vec<DirEntry>, OpenError> {
         fs::read_dir(&self.current_dir)?;
         let max_depth = match &self.pattern {
             None => Some(1),
@@ -1223,9 +1283,12 @@ impl Koil {
             }),
             _ => found.sort_unstable_by(|a, b| a.path().cmp(b.path())),
         }
-        let seen = seen_at(found, &self.settings, || self.stopped());
-        self.check_stopped()?;
-        Ok(seen)
+        Ok(found)
+    }
+
+    /// See [`seen_at`]
+    pub(crate) fn seen_at(&self, items: Vec<DirEntry>) -> Walked {
+        seen_at(items, self.sort().by, &self.settings, || self.stopped())
     }
 }
 
@@ -1233,12 +1296,18 @@ impl Koil {
 /// there are cores (but on the web), as it reads the disk again (and a dir's entries, when
 /// sorting by size): the walk reads a dir's entries on one thread, where a dir of 260,000 files
 /// took seconds; until it is `stopped`, and then some are left out
-fn seen_at(items: Vec<DirEntry>, settings: &Settings, stopped: impl Fn() -> bool + Sync) -> Walked {
+/// The listing is sorted by `by`, and shown with `settings`
+fn seen_at(
+    items: Vec<DirEntry>,
+    by: SortBy,
+    settings: &Settings,
+    stopped: impl Fn() -> bool + Sync,
+) -> Walked {
     let read = |items: Vec<DirEntry>| -> Walked {
         (items.into_iter())
             .take_while(|_| !stopped())
             .map(|item| {
-                let seen = (item.metadata().ok()).map(|m| Seen::new(item.path(), &m, settings));
+                let seen = (item.metadata().ok()).map(|m| Seen::new(item.path(), &m, by, settings));
                 (item.into_path(), seen)
             })
             .collect()

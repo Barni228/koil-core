@@ -20,6 +20,7 @@ pub mod apply;
 mod diff;
 mod drives;
 mod error;
+mod find;
 mod location;
 mod names;
 mod pattern;
@@ -70,7 +71,7 @@ pub struct Entry {
 }
 
 /// How the listing is shown, a frontend usually lets user change these
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Show hidden entries (names starting with `.`)
@@ -89,6 +90,31 @@ pub struct Settings {
 
     /// The order of [`Koil::listing`]
     pub sort: Sort,
+
+    /// The order of [`Koil::listing`] while it shows what words find ([`Pattern::Find`]),
+    /// instead of [`Settings::sort`]: what is found best first by default
+    pub find_sort: Sort,
+
+    /// Names that words do not find, nor anything in them, as if each was after a `-` in the
+    /// words (see [`Pattern::Find`]), like `node_modules`, where a `*` is any text
+    /// One that is a word to find is not left out, as user looks for it
+    pub find_skip: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            show_hidden: false,
+            respect_gitignore: false,
+            regex: false,
+            sort: Sort::default(),
+            find_sort: Sort {
+                by: SortBy::Match,
+                ..Sort::default()
+            },
+            find_skip: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -225,6 +251,15 @@ pub struct UndoableStep {
     pub blocked: Option<(Undo, Blocked)>,
 }
 
+/// What opening a location would list, see [`Koil::preview`]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Preview {
+    /// The first ones, in the listing's order, without IDs, as nothing is open
+    pub entries: Vec<Entry>,
+    /// How many there are
+    pub count: usize,
+}
+
 /// What [`Koil::apply`] or [`Koil::undo`] did
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -352,7 +387,30 @@ impl Koil {
     /// [`Koil::shows_drives`], and a drive's name alone (`C:`) is its root
     /// This never adds changes, new dirs must be written in the listing
     pub fn open<P: AsRef<Path>>(&mut self, location: P) -> Result<(), OpenError> {
-        self.atomically(|koil| koil.open_in_place(location.as_ref()))
+        self.atomically(|koil| koil.open_in_place(Place::Location(location.as_ref())))
+    }
+
+    /// Open what `words` find in `dir` and every dir in it (see [`Pattern::Find`]): files and
+    /// dirs by words in their paths, the best first (see [`Settings::find_sort`])
+    /// `dir` is read as [`Koil::open`] reads a dir (from [`Koil::current_dir`], `~` for the home
+    /// dir), and must be one, else it fails as `open` does for a dir. Afterwards
+    /// [`Koil::location`] is that dir, and [`Koil::pattern`] has the words
+    /// It fails with [`OverLimit`] as a pattern does
+    pub fn find<P: AsRef<Path>>(&mut self, dir: P, words: &str) -> Result<(), OpenError> {
+        self.atomically(|koil| koil.open_in_place(Place::Find(dir.as_ref(), words)))
+    }
+
+    /// [`Koil::find`] with `settings`, as [`Koil::open_with`] opens a location
+    pub fn find_with<P: AsRef<Path>>(
+        &mut self,
+        dir: P,
+        words: &str,
+        settings: Settings,
+    ) -> Result<(), OpenError> {
+        self.atomically(|koil| {
+            koil.settings = settings;
+            koil.open_in_place(Place::Find(dir.as_ref(), words))
+        })
     }
 
     /// [`Koil::open`] `location` with `settings`, as one step: if it fails, nothing changes,
@@ -367,7 +425,7 @@ impl Koil {
     ) -> Result<(), OpenError> {
         self.atomically(|koil| {
             koil.settings = settings;
-            koil.open_in_place(location.as_ref())
+            koil.open_in_place(Place::Location(location.as_ref()))
         })
     }
 
@@ -396,6 +454,78 @@ impl Koil {
         result
     }
 
+    /// What opening `location` with `settings` would list now, without opening it: the first
+    /// `most` entries, until `stop` is set (see [`Koil::until`])
+    /// A frontend can show it while user is still writing the location: it is not limited in
+    /// how many paths match ([`Limits::matches`])
+    pub fn preview<P: AsRef<Path>>(
+        &self,
+        location: P,
+        settings: Settings,
+        most: usize,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Preview, OpenError> {
+        self.preview_at(Place::Location(location.as_ref()), settings, most, stop)
+    }
+
+    /// [`Koil::preview`] of what `words` find in `dir` (see [`Koil::find`]), for a frontend
+    /// to show as they are typed: the first words match many, and only what is at the ones
+    /// it gives is read, as the best are first ([`SortBy::Match`])
+    pub fn preview_find<P: AsRef<Path>>(
+        &self,
+        dir: P,
+        words: &str,
+        settings: Settings,
+        most: usize,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Preview, OpenError> {
+        self.preview_at(Place::Find(dir.as_ref(), words), settings, most, stop)
+    }
+
+    /// See [`Koil::preview`]
+    fn preview_at(
+        &self,
+        place: Place,
+        settings: Settings,
+        most: usize,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Preview, OpenError> {
+        let mut koil = self.clone();
+        koil.settings = settings;
+        koil.limits.matches = usize::MAX;
+        koil.stop = Some(stop);
+        koil.go_to(place)?;
+        let mut cut = 0;
+        // else there is nothing to walk, see `read_view`
+        if koil.pattern.is_some() && koil.current_dir.is_dir() {
+            let mut found = koil.walk_items(&koil.view())?;
+            // the worst are not looked for, so they are all read if those are first
+            let cuts = most > 0 && found.len() > most && !koil.sort().reverse;
+            if let Some(find) = koil.ranks().filter(|_| cuts) {
+                let rank = |item: &ignore::DirEntry| {
+                    let path = item.path().strip_prefix(&koil.current_dir);
+                    let path = path.unwrap_or(item.path()).to_path_buf();
+                    (find.rank(&path), path)
+                };
+                let mut ranked: Vec<_> = found.into_iter().map(|i| (rank(&i), i)).collect();
+                ranked.select_nth_unstable_by(most - 1, |(a, _), (b, _)| a.cmp(b));
+                cut = ranked.len() - most;
+                ranked.truncate(most);
+                found = ranked.into_iter().map(|(_, item)| item).collect();
+            }
+            let seen = koil.seen_at(found);
+            koil.list(seen);
+        } else {
+            koil.read_listing()?;
+        }
+        koil.check_stopped()?;
+        let mut entries = koil.listing();
+        let count = entries.len() + cut;
+        entries.truncate(most);
+        entries.iter_mut().for_each(|entry| entry.id = None);
+        Ok(Preview { entries, count })
+    }
+
     /// The currently open directory as an absolute path, or the base dir of [`Koil::pattern`]
     /// Names of entries are relative to it
     /// It is `/` while the drives are open, which is no dir on disk (see
@@ -410,12 +540,13 @@ impl Koil {
     }
 
     /// What is open, for frontends to show, as it can be given to [`Koil::open`] again:
-    /// [`Koil::current_dir`], then a `/` and [`Koil::pattern`] if there is one
+    /// [`Koil::current_dir`], then a `/` and [`Koil::pattern`] if there is one, but words to
+    /// find, which are found again with [`Koil::find`] in this dir
     /// It only has `/`, also on Windows (`C:/src/*.rs`), so a pattern can be written after it
     /// It is `/` while the drives are open (see [`Koil::shows_drives`])
     pub fn location(&self) -> PathBuf {
         let dir = with_slashes(&self.current_dir);
-        let Some(pattern) = &self.pattern else {
+        let Some(Pattern::Glob(pattern) | Pattern::Regex(pattern)) = &self.pattern else {
             return dir;
         };
         let mut location = dir.into_os_string();
@@ -423,7 +554,7 @@ impl Koil {
         if !location.to_string_lossy().ends_with(is_separator) {
             location.push("/");
         }
-        location.push(pattern.as_str());
+        location.push(pattern);
         location.into()
     }
 
@@ -540,15 +671,36 @@ impl Koil {
         settings: Settings,
         location: Option<&Path>,
     ) -> Result<Updated, UpdateOpenError> {
+        self.update_and_go(entries, settings, location.map(Place::Location))
+    }
+
+    /// [`Koil::update_and_open`], then [`Koil::find`] `words` in `dir`, as one step
+    pub fn update_and_find(
+        &mut self,
+        entries: &[Entry],
+        settings: Settings,
+        dir: &Path,
+        words: &str,
+    ) -> Result<Updated, UpdateOpenError> {
+        self.update_and_go(entries, settings, Some(Place::Find(dir, words)))
+    }
+
+    /// See [`Koil::update_and_open`]
+    fn update_and_go(
+        &mut self,
+        entries: &[Entry],
+        settings: Settings,
+        place: Option<Place>,
+    ) -> Result<Updated, UpdateOpenError> {
         // in a copy, so nothing changes if it fails
         let mut updated = self.clone();
         let warnings = updated.update_entries(entries)?;
         let mut warning = None;
-        match location {
+        match place {
             // not read again first, as the location is read with them right away
-            Some(location) => {
+            Some(place) => {
                 updated.settings = settings;
-                updated.open_in_place(location)?;
+                updated.open_in_place(place)?;
             }
             None if settings != updated.settings => {
                 warning = updated.set_settings(settings).map_err(OpenError::from)?;
@@ -1076,21 +1228,43 @@ impl Koil {
     }
 
     /// See [`Koil::open`], which runs it on a copy, as it is left half done if it fails
-    fn open_in_place(&mut self, location: &Path) -> Result<(), OpenError> {
-        let Location { dir, pattern, .. } = self.read_location(location, self.settings.regex);
+    fn open_in_place(&mut self, place: Place) -> Result<(), OpenError> {
+        self.go_to(place)?;
+        self.read_listing()
+    }
+
+    /// Have `place` open, without reading what it lists
+    fn go_to(&mut self, place: Place) -> Result<(), OpenError> {
+        let Location { dir, pattern, .. } = match place {
+            Place::Location(location) => self.read_location(location, self.settings.regex),
+            Place::Find(dir, words) => match self.read_location(dir, false) {
+                Location {
+                    dir, pattern: None, ..
+                } => Location {
+                    dir,
+                    pattern: Some(Pattern::Find(words.to_string())),
+                    pattern_start: None,
+                },
+                // a pattern's base dir, but what it is written as is none
+                _ => return Err(OpenError::NotFound(self.absolute(dir))),
+            },
+        };
         if let Some(pattern) = &pattern {
             // the drives are no dir to walk
             if is_drives(&dir) {
-                return Err(OpenError::PatternInDrives(pattern.as_str().to_string()));
+                return Err(match pattern {
+                    Pattern::Find(_) => OpenError::FindInDrives,
+                    pattern => OpenError::PatternInDrives(pattern.as_str().to_string()),
+                });
             }
-            pattern.matcher()?;
+            pattern.matcher(&self.settings.find_skip)?;
         }
         if !self.is_dir(&dir) {
             return Err(self.not_a_dir(&dir));
         }
         self.current_dir = dir;
         self.pattern = pattern;
-        self.read_listing()
+        Ok(())
     }
 
     /// Run `actions` in order, then refresh, see [`Koil::apply`]
@@ -1425,7 +1599,8 @@ impl Koil {
         View {
             base: self.current_dir.clone(),
             matcher: (self.pattern.as_ref())
-                .map(|p| p.matcher().expect("the pattern was valid when opened")),
+                .map(|p| p.matcher(&self.settings.find_skip))
+                .map(|matcher| matcher.expect("the pattern was valid when opened")),
         }
     }
 
@@ -1453,7 +1628,7 @@ impl Koil {
 
     /// What decides which entries the listing shows (not [`Settings::regex`], which only
     /// changes how the next location is read), see [`Updated::moved`]
-    fn shows(&self) -> (&Path, Option<&Pattern>, bool, bool) {
+    fn shows(&self) -> (&Path, Option<&Pattern>, bool, bool, &[String]) {
         let settings = &self.settings;
         let pattern = self.pattern.as_ref();
         (
@@ -1461,6 +1636,10 @@ impl Koil {
             pattern,
             settings.show_hidden,
             settings.respect_gitignore,
+            match pattern {
+                Some(Pattern::Find(_)) => &settings.find_skip,
+                _ => &[],
+            },
         )
     }
 
@@ -1795,6 +1974,15 @@ impl Koil {
         }
         Ok(())
     }
+}
+
+/// What to open, see [`Koil::open`] and [`Koil::find`]
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    /// A location as written
+    Location(&'a Path),
+    /// Words to find in a dir
+    Find(&'a Path, &'a str),
 }
 
 fn to_id(index: usize) -> Id {

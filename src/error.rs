@@ -172,6 +172,10 @@ pub enum OpenError {
     /// [`Koil::shows_drives`](crate::Koil::shows_drives)), which are no dir to search
     PatternInDrives(String),
 
+    /// Words to find (see [`Koil::find`](crate::Koil::find)) in the drives (see
+    /// [`Koil::shows_drives`](crate::Koil::shows_drives)), which are no dir to search
+    FindInDrives,
+
     InvalidGlob {
         glob: String,
         #[source]
@@ -204,6 +208,9 @@ impl OpenError {
             OpenError::NotADirectory(p) => format!("`{}` is a file, not a directory", show(p)),
             OpenError::PatternInDrives(pattern) => {
                 format!("A pattern can't search the drives, start it with one, like `C:/{pattern}`")
+            }
+            OpenError::FindInDrives => {
+                "Words can't be found in all the drives, find them in one, like `C:/`".to_string()
             }
             OpenError::InvalidGlob { glob, .. } => {
                 format!("`{glob}` isn't a valid glob pattern")

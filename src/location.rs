@@ -186,18 +186,35 @@ fn is_pattern(regex: bool, part: &[ReadChar]) -> bool {
 /// `part` of a location (see [`read_quoted`]) as a regex if `regex`, else as a glob, with the
 /// quoted characters that have a meaning in it escaped
 fn part_text(regex: bool, part: &[ReadChar]) -> String {
-    let escaped: &[char] = match regex {
-        false => &['*', '?', '[', ']', '{', '}', ',', '\\'],
-        true => REGEX_SPECIAL,
-    };
     let mut text = String::new();
     for r in part {
-        if r.quoted && escaped.contains(&r.c) {
+        if r.quoted && escaped(regex).contains(&r.c) {
             text.push('\\');
         }
         text.push(r.c);
     }
     text
+}
+
+/// The characters that are escaped in a regex if `regex`, else in a glob, to be only
+/// themselves
+fn escaped(regex: bool) -> &'static [char] {
+    match regex {
+        false => &['*', '?', '[', ']', '{', '}', ',', '\\'],
+        true => REGEX_SPECIAL,
+    }
+}
+
+/// `text` as a regex if `regex`, else as a glob, that matches only it
+pub(crate) fn escape_special(text: &str, regex: bool) -> String {
+    let mut result = String::new();
+    for c in text.chars() {
+        if escaped(regex).contains(&c) {
+            result.push('\\');
+        }
+        result.push(c);
+    }
+    result
 }
 
 /// A location as it was written, see [`Koil::read_location`]
@@ -554,7 +571,7 @@ impl Koil {
 
     /// `path` (relative to [`Koil::current_dir`], see [`Koil::joined`]) as an absolute path,
     /// resolved as far as it can be
-    fn absolute(&self, path: &Path) -> PathBuf {
+    pub(crate) fn absolute(&self, path: &Path) -> PathBuf {
         let path = self.joined(path);
         resolve(&path).unwrap_or(path)
     }
