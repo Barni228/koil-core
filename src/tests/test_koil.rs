@@ -2527,6 +2527,32 @@ fn test_pattern_limits() {
 }
 
 #[test]
+fn test_pattern_limit_counts_what_is_left_out() {
+    let temp = limits_temp_dir();
+    let over_limit = |glob: &str, searched: usize| {
+        let limits = Limits {
+            matches: 5,
+            searched,
+        };
+        let mut koil = Koil::builder().limits(limits).build();
+        koil.library = Some(dunce::canonicalize(temp.path()).unwrap().join("a"));
+        let opened = koil.open(inside(temp.path(), glob));
+        matches!(
+            opened,
+            Err(OpenError::OverLimit(OverLimit::Searched { .. }))
+        )
+    };
+    // `a` is named, so its 30 files are read, though none can be shown
+    assert!(over_limit("a*/**/x", 20));
+    assert!(!over_limit("a*/**/x", 40));
+    // else it is not entered
+    assert!(!over_limit("**/x", 20));
+    // the 10 hidden files are read for a part that starts with a `.`
+    assert!(over_limit("{.x,b/*}", 10));
+    assert!(!over_limit("b/*", 10));
+}
+
+#[test]
 fn test_pattern_over_limit_on_reopen() {
     let temp = limits_temp_dir();
     let mut koil = limited_koil(&temp);

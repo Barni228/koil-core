@@ -1169,11 +1169,9 @@ impl Koil {
             }
             let is_dir = item.file_type().is_some_and(|t| t.is_dir());
             let (can_show, enters) = left_out.walks(&item, is_dir);
-            if !can_show && !enters {
-                return WalkState::Skip;
-            }
             let skip_inside =
                 is_dir && (!enters || prune.as_ref().is_some_and(|p| p.skips_inside(item.path())));
+            // also one that is left out, as it was read too
             let searched = searched.fetch_add(1, Ordering::Relaxed) + 1;
             let shown = match can_show {
                 true => view.try_contains(item.path(), is_dir),
