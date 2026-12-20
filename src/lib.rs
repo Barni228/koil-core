@@ -304,6 +304,12 @@ pub struct Koil {
     #[serde(skip)]
     /// What stops reading the open dir, while [`Koil::open_until`] opens it
     stop: Option<Arc<AtomicBool>>,
+
+    #[builder(default = pattern::user_library(), setter(skip))]
+    #[serde(skip, default = "pattern::user_library")]
+    /// The user's `Library` dir on macOS, which a pattern opened above it does not search (see
+    /// [`Koil::not_searched`])
+    library: Option<PathBuf>,
 }
 
 impl Default for Koil {
@@ -331,7 +337,8 @@ impl Koil {
     /// an escape, as everywhere else (so `C:\src\*.rs` is not the glob `*.rs` in `src`)
     /// It ignores case unless it has an uppercase letter (see [`Pattern`])
     /// A pattern fails with [`OverLimit`] if it matches or has to search more paths than
-    /// [`Limits`] allow, dirs that nothing inside can match are never searched
+    /// [`Limits`] allow, dirs that nothing inside can match are never searched, and neither is
+    /// the user's `Library` on macOS, unless it is named (see [`Koil::not_searched`])
     /// A path that is a dir is always opened as a dir, even if its name looks like a pattern
     /// It is read like a shell reads a path, without splitting it at spaces: what is quoted
     /// (`'my dir'`, `"my dir"`), or escaped with `\` (`my\ dir`, but not on Windows, where `\`

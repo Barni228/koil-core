@@ -1,7 +1,7 @@
 //! Following what changes on disk while koil has a dir open, see [`Koil::sync`]
 
 use crate::apply::Undo;
-use crate::pattern::{Prune, View};
+use crate::pattern::{LeftOut, Prune, View};
 use crate::{Entry, Id, Koil, Metadata, Settings, Warning, on_disk, rebase, to_id, with_slashes};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -148,6 +148,8 @@ pub struct Watched {
     open: PathBuf,
     view: Option<View>,
     prune: Option<Prune>,
+    /// What a pattern does not search (see [`LeftOut`])
+    left_out: Option<LeftOut>,
     /// The dirs of paths changed in the listings of other dirs
     others: HashSet<PathBuf>,
 }
@@ -170,8 +172,11 @@ impl Watched {
         match &view.matcher {
             None => parent == Some(self.open.as_path()),
             // a dir that has matches inside can be renamed, it is matched with a `/`
+            // what is not searched is skipped, as apps write to `~/Library` and to hidden dirs
+            // all the time, and each sync reads all of the open dir
             Some(_) => {
                 path.starts_with(&self.open)
+                    && !self.left_out.as_ref().is_some_and(|l| l.has(path))
                     && (view.contains(path, false)
                         || view.contains(path, true)
                         || self.prune.as_ref().is_none_or(|p| !p.skips_inside(path)))
@@ -270,8 +275,12 @@ impl Koil {
             return Watched::default();
         }
         let view = self.view();
+        let left_out = self.pattern.as_ref().map(|_| self.left_out());
         let others: HashSet<PathBuf> = (self.diff.with_id.iter())
-            .filter(|&(&index, (before, _))| !view.contains(before, self.ids[index].is_dir()))
+            .filter(|&(&index, (before, _))| {
+                !view.contains(before, self.ids[index].is_dir())
+                    || left_out.as_ref().is_some_and(|l| l.has(before))
+            })
             .filter_map(|(_, (before, _))| Some(before.parent()?.to_path_buf()))
             .collect();
         let mut dirs: BTreeMap<PathBuf, bool> = others.iter().map(|d| (d.clone(), false)).collect();
@@ -284,6 +293,7 @@ impl Koil {
             open: self.current_dir.clone(),
             prune: Prune::new(&view),
             view: Some(view),
+            left_out,
             others,
         }
     }

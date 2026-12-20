@@ -32,7 +32,8 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             matches: 10_000,
-            searched: 100_000,
+            // a home dir can have a few hundred thousand, which take about a second to read
+            searched: 1_000_000,
         }
     }
 }
@@ -624,49 +625,43 @@ fn expand_braces<'a>(
     Some(globs)
 }
 
-/// Which hidden entries (names starting with `.`) a glob shows while they are not shown (see
-/// [`Settings::show_hidden`]): as in a shell, a hidden name is matched only by a part of the
-/// glob that starts with a `.` itself, never by a wildcard (`.*`, `.config/*`, `**/.env`),
-/// and `**` does not go through hidden dirs
-/// A walk of the glob then has the hidden entries too (see [`Koil::walk`]), and this says
-/// which to take
-struct Dots {
+/// A glob as its parts between `/`, to match the names of a path one by one, where some names
+/// can only be matched in some ways, see [`GlobParts::follow`]
+struct GlobParts {
     /// The parts of each glob its `{...}` stand for (see [`expand_braces`])
-    globs: Vec<Vec<DotPart>>,
+    globs: Vec<Vec<GlobPart>>,
     /// Whether the glob ends with a `/`, so it matches only dirs (see [`split_slash`])
-    slash: bool,
+    dirs_only: bool,
     /// See [`ignores_case`]
     any_case: bool,
 }
 
 /// A part of a glob between `/`
-enum DotPart {
+enum GlobPart {
     /// `**`, any number of dirs that are not hidden
     Dirs,
     /// One name, and whether the part starts with a `.`, so it can match a hidden one
     Name(GlobMatcher, bool),
 }
 
-impl Dots {
-    /// `None` if no part of `glob` starts with a `.`, so it shows no hidden entries, or if it
-    /// is not read here: its `{...}` stand for over [`MAX_EXPANDED`] globs, or a class has a
-    /// `/` in it
-    fn new(glob: &str) -> Option<Dots> {
-        let (rest, slash) = split_slash(glob);
+impl GlobParts {
+    /// `None` if `glob` is not read here: its `{...}` stand for over [`MAX_EXPANDED`] globs,
+    /// or a class has a `/` in it
+    fn new(glob: &str) -> Option<GlobParts> {
+        let (rest, dirs_only) = split_slash(glob);
         let pieces = glob_pieces(rest)?;
-        let globs: Vec<Vec<DotPart>> = (expand_braces(&pieces, &mut 0, true)?.iter())
-            .map(|pieces| Dots::parts(pieces))
+        let globs = (expand_braces(&pieces, &mut 0, true)?.iter())
+            .map(|pieces| GlobParts::parts(pieces))
             .collect::<Option<_>>()?;
-        let has_dot = (globs.iter().flatten()).any(|part| matches!(part, DotPart::Name(_, true)));
-        has_dot.then_some(Dots {
+        Some(GlobParts {
             globs,
-            slash,
+            dirs_only,
             any_case: ignores_case(glob),
         })
     }
 
     /// The parts of a glob without braces, `None` if a class has a `/` in it
-    fn parts(pieces: &[GlobPiece]) -> Option<Vec<DotPart>> {
+    fn parts(pieces: &[GlobPiece]) -> Option<Vec<GlobPart>> {
         let mut parts = vec![String::new()];
         for piece in pieces {
             match piece {
@@ -678,16 +673,90 @@ impl Dots {
         }
         (parts.iter())
             .map(|part| match part.as_str() {
-                "**" => Some(DotPart::Dirs),
+                "**" => Some(GlobPart::Dirs),
                 part => {
                     let glob = glob_builder(part).build().ok()?.compile_matcher();
-                    Some(DotPart::Name(
+                    Some(GlobPart::Name(
                         glob,
                         part.starts_with('.') || part.starts_with("\\."),
                     ))
                 }
             })
             .collect()
+    }
+
+    /// Whether the glob matches `path` (relative to its base dir), and whether it can match
+    /// something inside it, if it is a dir
+    /// A hidden name is matched only by a part that starts with a `.`, and the name at `shut`
+    /// (an index) by any part but a `**`
+    fn follow(&self, path: &Path, is_dir: bool, shut: Option<usize>) -> (bool, bool) {
+        let mut names: Vec<String> = (path.components())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if self.any_case {
+            names = names.iter().map(|name| name.to_lowercase()).collect();
+        }
+        let enters = is_dir
+            && (self.globs.iter())
+                .any(|parts| GlobParts::states(parts, &names, shut)[..parts.len()].contains(&true));
+        // as for [`match_text`], a dir has a `/` after it, which a `*` matches with nothing
+        if is_dir && !self.dirs_only {
+            names.push(String::new());
+        }
+        let shows = (is_dir || !self.dirs_only)
+            && (self.globs.iter()).any(|parts| GlobParts::states(parts, &names, shut)[parts.len()]);
+        (shows, enters)
+    }
+
+    /// Which of `parts` can come next after `names` (`parts.len()` if they all matched), see
+    /// [`GlobParts::follow`]
+    fn states(parts: &[GlobPart], names: &[String], shut: Option<usize>) -> Vec<bool> {
+        // a `**` can match no dirs, so the part after it can come next too
+        let past_dirs = |states: &mut Vec<bool>| {
+            for (i, part) in parts.iter().enumerate() {
+                if states[i] && matches!(part, GlobPart::Dirs) {
+                    states[i + 1] = true;
+                }
+            }
+        };
+        let mut states = vec![false; parts.len() + 1];
+        states[0] = true;
+        past_dirs(&mut states);
+        for (at, name) in names.iter().enumerate() {
+            let hidden = is_hidden(name);
+            let mut next = vec![false; parts.len() + 1];
+            for (i, part) in parts.iter().enumerate().filter(|&(i, _)| states[i]) {
+                match part {
+                    GlobPart::Dirs if !hidden && shut != Some(at) => next[i] = true,
+                    GlobPart::Name(glob, dot) if (*dot || !hidden) && glob.is_match(name) => {
+                        next[i + 1] = true;
+                    }
+                    _ => {}
+                }
+            }
+            past_dirs(&mut next);
+            states = next;
+        }
+        states
+    }
+}
+
+/// Which hidden entries (names starting with `.`) a glob shows while they are not shown (see
+/// [`Settings::show_hidden`]): as in a shell, a hidden name is matched only by a part of the
+/// glob that starts with a `.` itself, never by a wildcard (`.*`, `.config/*`, `**/.env`),
+/// and `**` does not go through hidden dirs
+/// A walk of the glob then has the hidden entries too (see [`Koil::walk`]), and this says
+/// which to take
+struct Dots(GlobParts);
+
+impl Dots {
+    /// `None` if no part of `glob` starts with a `.`, so it shows no hidden entries, or if
+    /// [`GlobParts`] can not read it
+    fn new(glob: &str) -> Option<Dots> {
+        let parts = GlobParts::new(glob)?;
+        let has_dot =
+            (parts.globs.iter().flatten()).any(|part| matches!(part, GlobPart::Name(_, true)));
+        has_dot.then_some(Dots(parts))
     }
 
     /// Whether a walk that has hidden entries (see [`walker`]) takes `item`, in the base dir
@@ -699,57 +768,111 @@ impl Dots {
             return (false, false);
         }
         let path = item.path().strip_prefix(base).unwrap_or(item.path());
-        if !path.components().any(is_hidden) {
-            return (true, true);
+        match path.components().any(is_hidden) {
+            true => self.0.follow(path, is_dir, None),
+            false => (true, true),
         }
-        let mut names: Vec<String> = (path.components())
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        if self.any_case {
-            names = names.iter().map(|name| name.to_lowercase()).collect();
-        }
-        let enters = is_dir
-            && (self.globs.iter())
-                .any(|parts| Dots::states(parts, &names)[..parts.len()].contains(&true));
-        // as for [`match_text`], a dir has a `/` after it, which a `*` matches with nothing
-        if is_dir && !self.slash {
-            names.push(String::new());
-        }
-        let shows = (is_dir || !self.slash)
-            && (self.globs.iter()).any(|parts| Dots::states(parts, &names)[parts.len()]);
-        (shows, enters)
+    }
+}
+
+/// The user's `Library` on macOS (see [`Koil::library`]), which is searched like a hidden dir
+/// while hidden entries are not shown: a pattern opened above it finds it, but goes inside only
+/// where a part of it other than `**` matches its name (`~/Lib*/*`), and a regex, which has no
+/// parts, never does
+/// It has hundreds of thousands of files that apps keep, not the user, and macOS asks whether
+/// koil can read what other apps keep there
+#[derive(Clone)]
+pub(crate) struct Library {
+    path: PathBuf,
+    /// The base dir of the pattern
+    base: PathBuf,
+    /// How many names are before its own in its path from `base`
+    above: usize,
+    /// The glob, `None` for a regex, or a glob that [`GlobParts`] can not read
+    parts: Option<Arc<GlobParts>>,
+}
+
+impl Library {
+    /// `None` if `pattern`, with the base dir `base`, is not opened above `path`, or is a glob
+    /// with no `**`
+    fn new(path: &Path, base: &Path, pattern: &Pattern) -> Option<Library> {
+        let parts = match pattern {
+            Pattern::Glob(glob) if !glob.contains("**") => return None,
+            Pattern::Glob(glob) => GlobParts::new(glob).map(Arc::new),
+            Pattern::Regex(_) => None,
+        };
+        let names = path.strip_prefix(base).ok()?.components().count();
+        Some(Library {
+            path: path.to_path_buf(),
+            base: base.to_path_buf(),
+            above: names.checked_sub(1)?,
+            parts,
+        })
     }
 
-    /// Which of `parts` can come next after `names` (`parts.len()` if they all matched)
-    fn states(parts: &[DotPart], names: &[String]) -> Vec<bool> {
-        // a `**` can match no dirs, so the part after it can come next too
-        let past_dirs = |states: &mut Vec<bool>| {
-            for (i, part) in parts.iter().enumerate() {
-                if states[i] && matches!(part, DotPart::Dirs) {
-                    states[i + 1] = true;
-                }
-            }
-        };
-        let mut states = vec![false; parts.len() + 1];
-        states[0] = true;
-        past_dirs(&mut states);
-        for name in names {
-            let hidden = is_hidden(name);
-            let mut next = vec![false; parts.len() + 1];
-            for (i, part) in parts.iter().enumerate().filter(|&(i, _)| states[i]) {
-                match part {
-                    DotPart::Dirs if !hidden => next[i] = true,
-                    DotPart::Name(glob, dot) if (*dot || !hidden) && glob.is_match(name) => {
-                        next[i + 1] = true;
-                    }
-                    _ => {}
-                }
-            }
-            past_dirs(&mut next);
-            states = next;
+    /// Whether a walk can show `path`, and whether it goes inside it, if it is a dir
+    pub(crate) fn walks(&self, path: &Path, is_dir: bool) -> (bool, bool) {
+        if !path.starts_with(&self.path) {
+            return (true, true);
         }
-        states
+        let inside = path.strip_prefix(&self.base).unwrap_or(path);
+        let (shows, enters) = (self.parts.as_ref()).map_or((false, false), |p| {
+            p.follow(inside, is_dir, Some(self.above))
+        });
+        // itself, it is like any other dir
+        (shows || path == self.path, enters)
     }
+}
+
+/// What a walk of the open pattern leaves out, though it may match, see [`Koil::left_out`]
+#[derive(Clone)]
+pub(crate) struct LeftOut {
+    /// The base dir of the pattern
+    base: PathBuf,
+    /// Whether hidden entries are not shown, and then those that are anyway
+    hides: bool,
+    dots: Option<Arc<Dots>>,
+    library: Option<Library>,
+}
+
+impl LeftOut {
+    /// Whether a walk takes `item`: shows it if it matches, and goes inside it if it is a dir
+    /// Without `dots`, the walk has no hidden entries (see [`walker`])
+    fn walks(&self, item: &DirEntry, is_dir: bool) -> (bool, bool) {
+        let dots = (self.dots.as_ref()).map(|dots| dots.walks(item, &self.base, is_dir));
+        let library = (self.library.as_ref()).map(|library| library.walks(item.path(), is_dir));
+        let ((shows, enters), (library_shows, library_enters)) = (
+            dots.unwrap_or((true, true)),
+            library.unwrap_or((true, true)),
+        );
+        (shows && library_shows, enters && library_enters)
+    }
+
+    /// Whether a walk never gets to `path`, a file or a dir, which may be gone
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        let Ok(inside) = path.strip_prefix(&self.base) else {
+            return false;
+        };
+        let takes =
+            |walks: &dyn Fn(bool) -> (bool, bool)| walks(true) != (false, false) || walks(false).0;
+        let hidden = self.hides
+            && inside.components().any(is_hidden)
+            && !(self.dots.as_ref())
+                .is_some_and(|dots| takes(&|is_dir| dots.0.follow(inside, is_dir, None)));
+        let in_library = (self.library.as_ref())
+            .is_some_and(|library| !takes(&|is_dir| library.walks(path, is_dir)));
+        hidden || in_library
+    }
+}
+
+/// The user's `Library` dir on macOS, see [`Koil::library`]
+pub(crate) fn user_library() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let home = std::env::home_dir().filter(|home| !home.as_os_str().is_empty())?;
+    // as the open dir is
+    Some(dunce::canonicalize(home).ok()?.join("Library"))
 }
 
 /// Whether Windows hides `item` by its attributes, as [`walker`] does without hidden entries
@@ -898,6 +1021,39 @@ fn walk_in_order(
 }
 
 impl Koil {
+    /// The user's `Library` dir on macOS, if the open pattern could match something inside it,
+    /// but does not search it: it is opened above it (`~/**/*.txt`), hidden entries are not
+    /// shown (see [`Settings::show_hidden`]), and it does not name it (`~/Lib*/*`)
+    /// A frontend can say so, as what is missing from the listing may be there
+    pub fn not_searched(&self) -> Option<PathBuf> {
+        let library = self.left_out().library?;
+        let enters = library.walks(&library.path, true).1;
+        let matches_inside =
+            || Prune::new(&self.view()).is_none_or(|p| !p.skips_inside(&library.path));
+        (!enters && library.path.is_dir() && matches_inside()).then_some(library.path)
+    }
+
+    /// What a walk of the open pattern leaves out, as its settings say
+    pub(crate) fn left_out(&self) -> LeftOut {
+        let hides = !self.settings.show_hidden;
+        LeftOut {
+            base: self.current_dir.clone(),
+            hides,
+            // a glob with a part that starts with a `.` shows the hidden entries that part
+            // matches
+            dots: match &self.pattern {
+                Some(Pattern::Glob(glob)) if hides => Dots::new(glob).map(Arc::new),
+                _ => None,
+            },
+            library: match (&self.library, &self.pattern) {
+                (Some(library), Some(pattern)) if hides => {
+                    Library::new(library, &self.current_dir, pattern)
+                }
+                _ => None,
+            },
+        }
+    }
+
     /// Every path on disk that `view` shows, without hidden entries if they are not shown,
     /// and without ignored paths if [`Settings::respect_gitignore`] is on, and what is at each
     /// (`None` if it can not be read)
@@ -915,16 +1071,15 @@ impl Koil {
             Some(_) => None,
         };
         let (hidden, gitignore) = (self.settings.show_hidden, self.settings.respect_gitignore);
-        // a glob with a part that starts with a `.` shows the hidden entries that part matches
-        let dots = match &self.pattern {
-            Some(Pattern::Glob(glob)) if !hidden => Dots::new(glob),
-            _ => None,
-        };
-        let mut walk = walker(&self.current_dir, hidden || dots.is_some(), gitignore);
+        let left_out = self.left_out();
+        let mut walk = walker(
+            &self.current_dir,
+            hidden || left_out.dots.is_some(),
+            gitignore,
+        );
         walk.max_depth(max_depth);
 
         let prune = Prune::new(view);
-        let base = self.current_dir.as_path();
         let (pattern, limits) = (self.pattern.as_ref(), self.limits);
         let found = Mutex::new(Vec::new());
         let (searched, matched) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -942,18 +1097,14 @@ impl Koil {
                 return WalkState::Continue;
             }
             let is_dir = item.file_type().is_some_and(|t| t.is_dir());
-            // with `dots`, the walk has the hidden entries too, and they say which to take
-            let (dots_show, dots_enter) = match &dots {
-                Some(dots) => dots.walks(&item, base, is_dir),
-                None => (true, true),
-            };
-            if !dots_show && !dots_enter {
+            let (can_show, enters) = left_out.walks(&item, is_dir);
+            if !can_show && !enters {
                 return WalkState::Skip;
             }
-            let skip_inside = is_dir
-                && (!dots_enter || prune.as_ref().is_some_and(|p| p.skips_inside(item.path())));
+            let skip_inside =
+                is_dir && (!enters || prune.as_ref().is_some_and(|p| p.skips_inside(item.path())));
             let searched = searched.fetch_add(1, Ordering::Relaxed) + 1;
-            let shown = match dots_show {
+            let shown = match can_show {
                 true => view.try_contains(item.path(), is_dir),
                 false => Ok(false),
             };

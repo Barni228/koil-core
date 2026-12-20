@@ -2564,6 +2564,156 @@ fn test_glob_smart_case_skips_dirs() {
     assert!(skips(r"(Src|lib)/,*\.rs", "/base/SRC"));
 }
 
+// ── the user's `Library` ─────────────────────────────────────────────────────
+
+/// Koil whose user has `temp` as the home dir on macOS, with `location` opened inside it:
+/// `a.txt`, `docs/b.txt`, and in `Library/`, `c.txt`, `.d.txt` and `Caches/e.txt`
+fn home_koil(settings: Settings, location: &str) -> (tempfile::TempDir, Koil) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    fs::create_dir_all(root.join("Library/Caches")).unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
+    for file in [
+        "a.txt",
+        "docs/b.txt",
+        "Library/c.txt",
+        "Library/.d.txt",
+        "Library/Caches/e.txt",
+    ] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    let mut koil = Koil::builder().settings(settings).build();
+    koil.library = Some(root.join("Library"));
+    koil.open(inside(&root, location)).unwrap();
+    (temp, koil)
+}
+
+/// What [`home_koil`] lists, and whether it says that `Library` is not searched
+fn home_listing(settings: Settings, location: &str) -> (Vec<String>, bool) {
+    let (_temp, koil) = home_koil(settings, location);
+    let not_searched = koil.not_searched();
+    assert!(not_searched.is_none() || not_searched == koil.library);
+    (names(&koil), not_searched.is_some())
+}
+
+#[test]
+fn test_library_not_searched() {
+    let listed = |glob: &str| home_listing(Settings::default(), glob);
+    let all = |names: &[&str], not_searched: bool| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        (names, not_searched)
+    };
+    // a `**` does not go through it
+    assert_eq!(all(&["a.txt", "docs/b.txt"], true), listed("**/*.txt"));
+    assert_eq!(all(&[], true), listed("**/e.txt"));
+    assert_eq!(all(&[], true), listed("**/caches/*"));
+    // but finds it
+    assert_eq!(all(&["Library/"], true), listed("**/lib*/"));
+    // it can be named, and then what is named in it is searched
+    let inside_it = ["Library/Caches/e.txt", "Library/c.txt"];
+    assert_eq!(all(&inside_it, false), listed("lib*/**/*.txt"));
+    assert_eq!(all(&inside_it, false), listed("**/lib*/**/*.txt"));
+    assert_eq!(all(&["Library/c.txt"], false), listed("**/Library/*.txt"));
+    assert_eq!(all(&["Library/.d.txt"], false), listed("**/lib*/.*"));
+    // a wildcard is one name
+    assert_eq!(
+        all(&["Library/c.txt", "docs/b.txt"], false),
+        listed("*/*.txt")
+    );
+    // opened in it, or as a plain dir, it is like any other
+    assert_eq!(
+        all(&["Caches/e.txt", "c.txt"], false),
+        listed("Library/**/*.txt")
+    );
+    assert_eq!(all(&["e.txt"], false), listed("Library/Caches/**/*.txt"));
+    assert_eq!(all(&["Library/", "docs/", "a.txt"], false), listed(""));
+    // and where nothing in it can match, nothing is left out
+    assert_eq!(all(&["docs/b.txt"], false), listed("{docs,src}/**/*.txt"));
+}
+
+#[test]
+fn test_library_regex() {
+    let listed = |pattern: &str| home_listing(regex(), pattern);
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!((names(&["a.txt", "docs/b.txt"]), true), listed(r".*\.txt"));
+    assert_eq!((names(&["Library/"]), true), listed("L.*"));
+    // opened in it
+    let inside_it = names(&["Caches/e.txt", "c.txt"]);
+    assert_eq!((inside_it, false), listed(r"Library/.*\.txt"));
+    assert_eq!((names(&["docs/b.txt"]), false), listed("(docs)/.+"));
+    assert_eq!((names(&["a.txt"]), false), listed(r",*\.txt"));
+}
+
+#[test]
+fn test_library_with_hidden() {
+    let show_hidden = || Settings {
+        show_hidden: true,
+        ..Settings::default()
+    };
+    let all = [
+        "Library/.d.txt",
+        "Library/Caches/e.txt",
+        "Library/c.txt",
+        "a.txt",
+        "docs/b.txt",
+    ];
+    let (listed, not_searched) = home_listing(show_hidden(), "**/*.txt");
+    assert_eq!(all, listed[..]);
+    assert!(!not_searched);
+
+    // and turned on later
+    let (_temp, mut koil) = home_koil(Settings::default(), "**/*.txt");
+    koil.set_settings(show_hidden()).unwrap();
+    assert_eq!(all, names(&koil)[..]);
+}
+
+#[test]
+fn test_library_is_the_users() {
+    let library = Koil::default().library;
+    assert_eq!(cfg!(target_os = "macos"), library.is_some());
+    if let Some(library) = library {
+        assert!(library.ends_with("Library") && library.is_dir());
+    }
+}
+
+#[test]
+fn test_watched_skips_what_is_not_searched() {
+    let (_temp, koil) = home_koil(Settings::default(), "**/*.txt");
+    let root = koil.current_dir().to_path_buf();
+    let affects = |koil: &Koil, path: &str| koil.watched().affects(&root.join(path));
+    assert!(affects(&koil, "new.txt"));
+    assert!(affects(&koil, "docs/new"));
+    for path in ["Library/new.txt", "Library/Caches/new", ".cache/new.txt"] {
+        assert!(!affects(&koil, path), "{path}");
+    }
+    // but not what is searched, or shown
+    let (_temp, koil) = home_koil(Settings::default(), "{**/.cache,lib*}/*.txt");
+    let root = koil.current_dir().to_path_buf();
+    let affects = |path: &str| koil.watched().affects(&root.join(path));
+    assert!(affects("Library/new.txt"));
+    assert!(affects("docs/.cache/new.txt"));
+    assert!(!affects("docs/.other/new.txt"));
+}
+
+#[test]
+fn test_watched_changed_where_not_searched() {
+    let (_temp, mut koil) = home_koil(Settings::default(), "Library");
+    let root = koil.library.clone().unwrap();
+    let entries = [
+        keep(&koil, "Caches/"),
+        with_id(id(&koil, "c.txt"), "renamed.txt"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.open(inside(root.parent().unwrap(), "**/*.txt"))
+        .unwrap();
+    // what user changed there is still followed, and shown
+    assert!(koil.watched().affects(&root.join("c.txt")));
+    assert_eq!(
+        ["Library/renamed.txt", "a.txt", "docs/b.txt"],
+        names(&koil)[..]
+    );
+}
+
 // ── gitignore ────────────────────────────────────────────────────────────────
 
 /// A temp dir, with a `.gitignore` that ignores `target/` and `*.log`, and:

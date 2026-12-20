@@ -88,6 +88,9 @@ temporary name.
 - **Smart case.** A pattern ignores case unless it has an uppercase letter, so `**/*readme*`
   finds `README.md`. In a regex, the letters of an escape (`\S`) do not count, and `(?-i)`
   or `(?i)` says it itself.
+- **`~/Library` on macOS is left out** of a pattern opened above it, like `~/**/*.txt`, as
+  hidden dirs are, until hidden entries are shown. Naming it (`~/Lib*/*`), or opening a
+  pattern in it, searches it.
 - **Globs match dirs with their `/`.** A dir is matched as it is listed, with a `/` after
   it, so unlike in a shell, `*` matches only files, `*/` only dirs, and `{*,*/}` both. As
   in a shell, a wildcard never matches a hidden name, but a part that starts with a `.`
