@@ -302,7 +302,7 @@ pub struct Koil {
 
     #[builder(default, setter(skip))]
     #[serde(skip)]
-    /// What stops reading the open dir, while [`Koil::open_until`] opens it
+    /// What stops reading the open dir, while [`Koil::until`] reads it
     stop: Option<Arc<AtomicBool>>,
 
     #[builder(default = pattern::user_library(), setter(skip))]
@@ -371,9 +371,8 @@ impl Koil {
         })
     }
 
-    /// [`Koil::open_with`], until `stop` is set (from another thread): then it fails with an
-    /// [`io::ErrorKind::Interrupted`] soon after, as a dir of 260,000 files takes seconds to
-    /// read. What the system is asked for is waited for (a share whose server is gone)
+    /// [`Koil::open_with`], until `stop` is set (see [`Koil::until`]), as a dir of 260,000 files
+    /// takes seconds to read
     /// A frontend can show what is in a dir with it while user is on it, and stop once it
     /// shows something else
     pub fn open_until<P: AsRef<Path>>(
@@ -382,13 +381,19 @@ impl Koil {
         settings: Settings,
         stop: Arc<AtomicBool>,
     ) -> Result<(), OpenError> {
-        self.atomically(|koil| {
-            koil.settings = settings;
-            koil.stop = Some(stop);
-            koil.open_in_place(location.as_ref())?;
-            koil.stop = None;
-            Ok(())
-        })
+        self.until(stop, |koil| koil.open_with(location, settings))
+    }
+
+    /// Run `read`, which reads the open dir again, or opens another ([`Koil::open`],
+    /// [`Koil::update_and_open`], [`Koil::sync`]), until `stop` is set (from another thread):
+    /// then it fails with an [`io::ErrorKind::Interrupted`] soon after, and nothing changes
+    /// What the system is asked for is waited for (a share whose server is gone)
+    /// Not for an apply or an undo: they run all the same, and only what they read after fails
+    pub fn until<T>(&mut self, stop: Arc<AtomicBool>, read: impl FnOnce(&mut Koil) -> T) -> T {
+        let before = self.stop.replace(stop);
+        let result = read(self);
+        self.stop = before;
+        result
     }
 
     /// The currently open directory as an absolute path, or the base dir of [`Koil::pattern`]
@@ -1434,7 +1439,7 @@ impl Koil {
         with_slashes(path.strip_prefix(&self.current_dir).unwrap())
     }
 
-    /// Fails once what is being opened is to stop (see [`Koil::open_until`])
+    /// Fails once what is being read is to stop (see [`Koil::until`])
     pub(crate) fn check_stopped(&self) -> io::Result<()> {
         match self.stopped() {
             true => Err(io::ErrorKind::Interrupted.into()),

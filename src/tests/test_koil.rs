@@ -3156,6 +3156,58 @@ fn test_open_until() {
 }
 
 #[test]
+fn test_until() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("a"), "").unwrap();
+    let stop = Arc::new(AtomicBool::new(true));
+    for location in [root.clone(), inside(&root, "**")] {
+        let mut koil = Koil::default();
+        koil.open(&location).unwrap();
+        let mut entries = koil.listing();
+        fs::write(root.join("new"), "").unwrap();
+
+        // stopped, nothing changes: what is on disk is still to be found, and the listing that
+        // was given is not read
+        let before = koil.save_state();
+        let synced = koil.until(Arc::clone(&stop), |koil| koil.sync(&entries));
+        assert_eq!(
+            io::ErrorKind::Interrupted,
+            synced.unwrap_err().kind(),
+            "{location:?}"
+        );
+        entries.push(Entry {
+            id: None,
+            name: "made".into(),
+            is_dir: false,
+        });
+        let updated = koil.until(Arc::clone(&stop), |koil| {
+            koil.update_and_open(&entries, show_hidden(), Some(Path::new("dir")))
+        });
+        assert!(matches!(
+            updated,
+            Err(UpdateOpenError::Open(OpenError::Io(error)))
+                if error.kind() == io::ErrorKind::Interrupted
+        ));
+        assert_eq!(before, koil.save_state());
+
+        // and nothing stops what is run after, or by a flag that is not set
+        entries.pop();
+        assert_eq!(1, koil.clone().sync(&entries).unwrap().edits.len());
+        let going = Arc::new(AtomicBool::new(false));
+        let synced = koil.until(Arc::clone(&going), |koil| koil.sync(&entries));
+        assert_eq!(1, synced.unwrap().edits.len());
+        going.store(true, Ordering::Relaxed);
+        koil.refresh().unwrap();
+        fs::remove_file(root.join("new")).unwrap();
+    }
+}
+
+#[test]
 fn test_open_with() {
     let mut koil = test_koil();
     koil.open_with("dir", show_hidden()).unwrap();

@@ -1130,7 +1130,7 @@ impl Koil {
     /// (`None` if it can not be read)
     /// Fails if [`Koil::current_dir`] can not be read, but dirs inside it that can not be read
     /// are skipped, or if a pattern goes over [`Limits`], or once it is to stop (see
-    /// [`Koil::open_until`])
+    /// [`Koil::until`])
     pub(crate) fn walk(&self, view: &View) -> Result<Walked, OpenError> {
         fs::read_dir(&self.current_dir)?;
         let max_depth = match &self.pattern {
