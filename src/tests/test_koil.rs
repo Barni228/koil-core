@@ -2264,12 +2264,6 @@ fn test_regex_looking_around_skips_dirs() {
     assert!(!view.contains(Path::new("/base/src/a.min.js"), false));
     assert!(!view.contains(Path::new("/base/other/a.js"), false));
 
-    // but not the ones only a look around rules out, which it enters for nothing
-    let view = regex_view("(?!target/).*");
-    let prune = Prune::new(&view).unwrap();
-    assert!(!prune.skips_inside(Path::new("/base/target")));
-    assert!(!view.contains(Path::new("/base/target/debug"), true));
-
     // a `\1` is taken as anything its group can match
     let view = regex_view(r"(,+)/\1\.rs");
     let prune = Prune::new(&view).unwrap();
@@ -2286,11 +2280,89 @@ fn test_regex_looking_around_skips_dirs() {
 }
 
 #[test]
+fn test_regex_rules_out_dirs() {
+    let skips = |regex: &str, dir: &str| {
+        let prune = Prune::new(&regex_view(regex)).unwrap();
+        prune.skips_inside(&Path::new("/base").join(dir))
+    };
+    // what a regex says at its start that a path does not start with
+    for dir in ["target", "target/debug", "TARGET"] {
+        assert!(skips("(?!target/).*", dir), "{dir}");
+    }
+    for dir in ["src", "src/target", "target2", "my_target"] {
+        assert!(!skips("(?!target/).*", dir), "{dir}");
+    }
+    // without the `/`, it is how a name starts
+    assert!(skips(
+        r"(?i)(?!backups|emsdk).*readme(\.md)?",
+        "Backups-old"
+    ));
+    assert!(!skips(r"(?i)(?!backups|emsdk).*readme(\.md)?", "src/emsdk"));
+    // anywhere, one name or how it ends
+    for dir in ["not_here", "a/not_here", "a/b/not_here/c"] {
+        assert!(skips("(?!.*not_here/).*", dir), "{dir}");
+        assert!(skips("(?!(.*/)?not_here/).*", dir), "{dir}");
+    }
+    assert!(skips("(?!.*not_here/).*", "a/really_not_here"));
+    assert!(!skips("(?!(.*/)?not_here/).*", "a/really_not_here"));
+    assert!(!skips("(?!,*not_here/).*", "a/not_here"));
+    // all of them, also after others, and in a group
+    for dir in ["a", "b", "c/d"] {
+        assert!(skips(r"(?!a/)(?=,)(?!b/|.*\.x$)((?!c/d/).*)", dir), "{dir}");
+    }
+    assert!(!skips(r"(?!a/)(?=,)(?!b/|.*\.x$)((?!c/d/).*)", "c"));
+    // but not where it depends on what comes after it, or is not at the start
+    for regex in [
+        "(?!target/$).*",
+        r"(?!target\b).*",
+        "(?!target(?=/x)).*",
+        "(?!(?>target/)).*",
+        ".*(?!target/).*",
+        "(?!target/).*|.*",
+        "((?!target/).)*",
+        "((?!target/))?.*",
+    ] {
+        assert!(!skips(regex, "target"), "{regex}");
+    }
+
+    // it skips them though nothing else tells which ones to skip
+    assert!(Prune::new(&regex_view(r".*\Z")).is_none());
+    assert!(skips(r"(?!target/).*\Z", "target"));
+    assert!(!skips(r"(?!target/).*\Z", "src"));
+}
+
+#[test]
+fn test_regex_does_not_search_ruled_out() {
+    let temp = limits_temp_dir();
+    let mut koil = limited_koil(&temp);
+    // `a/deep/` is never entered, or its 30 files would go over the limit
+    for pattern in ["(?!a/).*x", "(?!(.*/)?deep/).*x", "(?!.*deep/).*x"] {
+        koil.open(inside(temp.path(), pattern)).unwrap();
+        assert_eq!(names(&koil), ["b/x"], "{pattern}");
+    }
+    assert!(koil.open(inside(temp.path(), "(?!a/$).*x")).is_err());
+}
+
+#[test]
 fn test_regex_skips_no_match() {
     let patterns = [
         r"(src|lib)/,*(?<!\.min)\.js",
         r".*(?<!\.min)\.js",
         "(?!lib/).*",
+        "(?!(.*/)?deep/).*",
+        "(?!src/$).*",
+        "(?!src/,*$).*",
+        r"(?!src/a\b).*",
+        "(?!src(?=/deep)).*",
+        "(?!(?>,*/)a).*",
+        "(?!(,)(,*)/\\2).*",
+        "(?!lib/|s/)(?!,*$).*",
+        "(?!src/).*|src/deep/.*",
+        "((?!src/).)*|src/a,*",
+        "((?!src/))?src/.*",
+        r"(?-i)(?!SRC/).*src\.js",
+        "(?!(?!src/)).*",
+        "(?!(?=lib)).*",
         r"(,+)/\1\.js",
         r"(,+)/(?:,+/)*\1\.js",
         r"(?=(,+))src/(,+)/\1\.js",

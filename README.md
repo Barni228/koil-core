@@ -83,8 +83,9 @@ temporary name.
 - **Patterns.** Open a glob like `src/**/*.rs`, or a regex, to edit every matching file and
   dir at once. A regex can look around and back, like `.*(?<!\.min)\.js` or `(,+)/\1\.rs`.
   Names are shown relative to the base dir. Dirs that nothing inside can match
-  are never searched, and a pattern that matches or has to search too much (`Limits`) stops
-  early, instead of reading every path.
+  are never searched, also those that a regex rules out at its start
+  (`(?!(.*/)?target/).*\.rs`), and a pattern that matches or has to search too much
+  (`Limits`) stops early, instead of reading every path.
 - **Smart case.** A pattern ignores case unless it has an uppercase letter, so `**/*readme*`
   finds `README.md`. In a regex, the letters of an escape (`\S`) do not count, and `(?-i)`
   or `(?i)` says it itself.

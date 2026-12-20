@@ -4,7 +4,7 @@
 use crate::drives::{is_drive_root, is_drives};
 use crate::sync::Seen;
 use crate::{GlobError, Koil, OpenError, OverLimit, Settings, is_hidden};
-use fancy_regex::{Absent, Assertion, Expr, Regex, RegexBuilder};
+use fancy_regex::{Absent, Assertion, Expr, LookAround, Regex, RegexBuilder};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use regex_automata::dfa::{Automaton, StartKind, dense};
@@ -118,7 +118,7 @@ impl Pattern {
                 // the whole path must match
                 let whole = format!("{flags}^(?:{})$", expand_commas(regex));
                 RegexMatcher::new(&whole)
-                    .map(Matcher::Regex)
+                    .map(|regex| Matcher::Regex(regex.into()))
                     .map_err(invalid)
             }
         }
@@ -173,7 +173,7 @@ pub(crate) enum Matcher {
         /// See [`ignores_case`]
         any_case: bool,
     },
-    Regex(RegexMatcher),
+    Regex(Box<RegexMatcher>),
 }
 
 impl Matcher {
@@ -244,6 +244,8 @@ pub(crate) struct RegexMatcher {
     /// `loose` compiled, if it matches more than `exact`: a path it does not match is not
     /// tried with `exact`, which is much slower when it has to go back
     filter: Option<Regex>,
+    /// What the regex says at its start that a path does not start with, see [`ruled_out`]
+    ruled_out: Option<Regex>,
 }
 
 impl RegexMatcher {
@@ -268,6 +270,7 @@ impl RegexMatcher {
             loose: loose.filter(|_| !looser || filter.is_some()),
             exact,
             filter,
+            ruled_out: ruled_out(&tree.expr),
         })
     }
 
@@ -279,6 +282,56 @@ impl RegexMatcher {
         }
         self.exact.is_match(text).map_err(|_| TooSlow)
     }
+}
+
+/// A regex of the texts that no match of `expr` starts with: what is in the `(?!...)` it starts
+/// with, like `(.*/)?target/` in `(?!(.*/)?target/).*\.rs`. If a dir's text starts with one,
+/// so does the text of everything inside it
+/// That is only so if what comes after the text it matches does not matter, so one that looks
+/// around, or has a `$` or a `\b`, is left out. `None` if there are none
+fn ruled_out(expr: &Expr) -> Option<Regex> {
+    /// Adds the ones `expr` starts with to `found`, and returns whether it takes no text, so
+    /// what is after it is still at the start
+    fn find(expr: &Expr, found: &mut Vec<String>) -> bool {
+        match expr {
+            Expr::Empty | Expr::Assertion(_) => true,
+            Expr::LookAround(child, LookAround::LookAheadNeg) => {
+                add(child, found);
+                true
+            }
+            Expr::LookAround(..) => true,
+            Expr::Group(child) => find(child, found),
+            Expr::Concat(children) => children.iter().all(|child| find(child, found)),
+            _ => false,
+        }
+    }
+    /// Adds `expr`, or each option of it (`a|b`) that can be added, as a text that starts with
+    /// any of them is ruled out
+    fn add(expr: &Expr, found: &mut Vec<String>) {
+        match expr {
+            Expr::Group(child) => return add(child, found),
+            Expr::Alt(options) => return options.iter().for_each(|option| add(option, found)),
+            _ => {}
+        }
+        let mut loosener = Loosener::new(expr);
+        if !has_assertion(expr)
+            && let Some(same) = loosener.loosen(expr, false)
+            && !loosener.looser
+        {
+            let mut text = String::new();
+            same.to_str(&mut text, 0);
+            found.push(format!("(?:{text})"));
+        }
+    }
+    fn has_assertion(expr: &Expr) -> bool {
+        matches!(expr, Expr::Assertion(_)) || expr.children_iter().any(has_assertion)
+    }
+    let mut found = Vec::new();
+    find(expr, &mut found);
+    if found.is_empty() {
+        return None;
+    }
+    Regex::new(&format!("^(?:{})", found.join("|"))).ok()
 }
 
 /// Makes a regex the `regex` crate can do (see [`Expr::to_str`]) that matches everything
@@ -897,18 +950,28 @@ pub(crate) struct Prune {
     base: PathBuf,
     matcher: Matcher,
     /// [`Matcher::dfa`], which tells when no text that starts with a dir's can match
-    dfa: dense::DFA<Vec<u32>>,
+    dfa: Option<dense::DFA<Vec<u32>>>,
 }
 
 impl Prune {
-    /// `None` without a pattern, or if its DFA would be too big, then every dir is entered
+    /// `None` without a pattern, or if nothing tells which dirs to skip (its DFA would be too
+    /// big, and it starts with no `(?!...)`), then every dir is entered
     pub(crate) fn new(view: &View) -> Option<Prune> {
         let matcher = view.matcher.as_ref()?;
-        Some(Prune {
+        let prune = Prune {
             base: view.base.clone(),
-            dfa: matcher.dfa()?,
+            dfa: matcher.dfa(),
             matcher: matcher.clone(),
-        })
+        };
+        (prune.dfa.is_some() || prune.ruled_out().is_some()).then_some(prune)
+    }
+
+    /// See [`RegexMatcher::ruled_out`]
+    fn ruled_out(&self) -> Option<&Regex> {
+        match &self.matcher {
+            Matcher::Regex(regex) => regex.ruled_out.as_ref(),
+            Matcher::Glob { .. } => None,
+        }
     }
 
     /// Whether nothing inside the dir `path` can match
@@ -918,20 +981,28 @@ impl Prune {
         };
         // the text of every path inside is the dir's (its `/` included), and then more
         let text = self.matcher.text(path, true);
+        if let Some(ruled_out) = self.ruled_out()
+            && ruled_out.is_match(&text).unwrap_or(false)
+        {
+            return true;
+        }
+        let Some(dfa) = &self.dfa else {
+            return false;
+        };
         let input = Input::new(&text).anchored(Anchored::Yes);
-        let Ok(mut state) = self.dfa.start_state_forward(&input) else {
+        let Ok(mut state) = dfa.start_state_forward(&input) else {
             return false;
         };
         for &byte in text.as_bytes() {
-            state = self.dfa.next_state(state, byte);
-            if self.dfa.is_quit_state(state) {
+            state = dfa.next_state(state, byte);
+            if dfa.is_quit_state(state) {
                 return false;
             }
-            if self.dfa.is_dead_state(state) {
+            if dfa.is_dead_state(state) {
                 return true;
             }
         }
-        (0..=u8::MAX).all(|byte| self.dfa.is_dead_state(self.dfa.next_state(state, byte)))
+        (0..=u8::MAX).all(|byte| dfa.is_dead_state(dfa.next_state(state, byte)))
     }
 }
 
