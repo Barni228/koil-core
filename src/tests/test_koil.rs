@@ -2735,7 +2735,9 @@ fn test_library_preview() {
     let (_temp, koil) = home_koil(Settings::default(), "");
     let root = koil.current_dir().to_path_buf();
     let preview = |location: &str| {
-        (koil.preview(root.join(location), Settings::default(), 10, Arc::default()))
+        // not `root.join`, whose `\` on Windows would escape the pattern's `*`
+        let location = inside(&root, location);
+        (koil.preview(location, Settings::default(), 10, Arc::default()))
             .unwrap()
             .not_searched
     };
