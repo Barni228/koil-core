@@ -25,6 +25,7 @@ mod location;
 mod names;
 mod pattern;
 mod planner;
+mod preview;
 mod serde_path;
 mod sort;
 mod sync;
@@ -37,6 +38,7 @@ pub use error::{
 };
 pub use location::{Completion, Location};
 pub use pattern::{Limits, Pattern};
+pub use preview::FindIndex;
 use sort::OnDisk;
 pub use sort::{Metadata, Sort, SortBy, disk_size};
 pub use sync::{Conflict, ConflictKind, Edit, Synced, Watched};
@@ -461,7 +463,9 @@ impl Koil {
     /// What opening `location` with `settings` would list now, without opening it: the first
     /// `most` entries, until `stop` is set (see [`Koil::until`])
     /// A frontend can show it while user is still writing the location: it is not limited in
-    /// how many paths match ([`Limits::matches`])
+    /// how many paths match ([`Limits::matches`]), and only the first `most` of what a pattern
+    /// matches are listed, as listing all of them took longer than finding them; all are read
+    /// only if the listing is sorted by what is on disk
     pub fn preview<P: AsRef<Path>>(
         &self,
         location: P,
@@ -473,8 +477,8 @@ impl Koil {
     }
 
     /// [`Koil::preview`] of what `words` find in `dir` (see [`Koil::find`]), for a frontend
-    /// to show as they are typed: the first words match many, and only what is at the ones
-    /// it gives is read, as the best are first ([`SortBy::Match`])
+    /// to show as they are typed, where the first letters find many (see
+    /// [`Koil::preview_find_in`], which does not walk the dir at each key)
     pub fn preview_find<P: AsRef<Path>>(
         &self,
         dir: P,
@@ -486,53 +490,38 @@ impl Koil {
         self.preview_at(Place::Find(dir.as_ref(), words), settings, most, stop)
     }
 
-    /// See [`Koil::preview`]
-    fn preview_at(
+    /// Walks `dir` (read as [`Koil::find`] reads it) once, for what words can find there with
+    /// `settings`, until `stop` is set (see [`Koil::until`]), so a frontend can show what words
+    /// being typed find at each key from it ([`Koil::preview_find_in`]), without walking it
+    /// again: a home dir took a third of a second a key, and what the words found showed only
+    /// once user stopped typing for that long
+    /// It is what is on disk now: a frontend walks it again now and then, and opening the words
+    /// walks the dir as ever. It has every path that any words can find (not over
+    /// [`Limits::searched`]), but those that only a word that starts with a `.` finds while
+    /// hidden entries are not shown, and those that [`Settings::find_skip`] leaves out
+    pub fn find_index<P: AsRef<Path>>(
         &self,
-        place: Place,
+        dir: P,
+        settings: Settings,
+        stop: Arc<AtomicBool>,
+    ) -> Result<FindIndex, OpenError> {
+        self.index_find(dir.as_ref(), settings, stop)
+    }
+
+    /// [`Koil::preview_find`] from `index` ([`Koil::find_index`]), which takes a few
+    /// milliseconds for a home dir; walking `dir` as that does if `index` does not have all that
+    /// `words` can find: it is of another dir, or walked with other settings, or a word starts
+    /// with a `.` or is one of [`Settings::find_skip`]
+    pub fn preview_find_in<P: AsRef<Path>>(
+        &self,
+        index: &FindIndex,
+        dir: P,
+        words: &str,
         settings: Settings,
         most: usize,
         stop: Arc<AtomicBool>,
     ) -> Result<Preview, OpenError> {
-        let mut koil = self.clone();
-        koil.settings = settings;
-        koil.limits.matches = usize::MAX;
-        koil.stop = Some(stop);
-        koil.go_to(place)?;
-        let mut cut = 0;
-        // else there is nothing to walk, see `read_view`
-        if koil.pattern.is_some() && koil.current_dir.is_dir() {
-            let mut found = koil.walk_items(&koil.view())?;
-            // the worst are not looked for, so they are all read if those are first
-            let cuts = most > 0 && found.len() > most && !koil.sort().reverse;
-            if let Some(find) = koil.ranks().filter(|_| cuts) {
-                let rank = |item: &ignore::DirEntry| {
-                    let path = item.path().strip_prefix(&koil.current_dir);
-                    let path = path.unwrap_or(item.path()).to_path_buf();
-                    (find.rank(&path), path)
-                };
-                let mut ranked: Vec<_> = found.into_iter().map(|i| (rank(&i), i)).collect();
-                ranked.select_nth_unstable_by(most - 1, |(a, _), (b, _)| a.cmp(b));
-                cut = ranked.len() - most;
-                ranked.truncate(most);
-                found = ranked.into_iter().map(|(_, item)| item).collect();
-            }
-            let seen = koil.seen_at(found);
-            koil.list(seen);
-        } else {
-            koil.read_listing()?;
-        }
-        koil.check_stopped()?;
-        let mut entries = koil.listing();
-        let count = entries.len() + cut;
-        let not_searched = (count == 0).then(|| koil.not_searched()).flatten();
-        entries.truncate(most);
-        entries.iter_mut().for_each(|entry| entry.id = None);
-        Ok(Preview {
-            entries,
-            count,
-            not_searched,
-        })
+        self.preview_in(index, dir.as_ref(), words, settings, most, stop)
     }
 
     /// The currently open directory as an absolute path, or the base dir of [`Koil::pattern`]
@@ -596,7 +585,15 @@ impl Koil {
     /// entries it has, as all of them do in [`Koil::listing`]
     /// It is asked for each dir once, and only when the listing is sorted by a size
     pub fn listing_with(&self, dir_size: impl Fn(&Path) -> Option<u64>) -> Vec<Entry> {
-        let view = self.view();
+        self.listing_in(&self.view(), dir_size)
+    }
+
+    /// [`Koil::listing_with`], where `view` is the open view, compiled already
+    pub(crate) fn listing_in(
+        &self,
+        view: &View,
+        dir_size: impl Fn(&Path) -> Option<u64>,
+    ) -> Vec<Entry> {
         let in_view = |index: usize, path: &Path| view.contains(path, self.is_dir_at(index));
         // a drive is a dir, even with no disk in it
         let is_dir = |index: usize| is_drive_root(&self.ids[index]) || self.is_dir_at(index);
@@ -1238,12 +1235,15 @@ impl Koil {
 
     /// See [`Koil::open`], which runs it on a copy, as it is left half done if it fails
     fn open_in_place(&mut self, place: Place) -> Result<(), OpenError> {
-        self.go_to(place)?;
-        self.read_listing()
+        let view = self.go_to(place)?;
+        let paths = self.read_view(&view)?;
+        self.list_in(paths, &view);
+        Ok(())
     }
 
-    /// Have `place` open, without reading what it lists
-    fn go_to(&mut self, place: Place) -> Result<(), OpenError> {
+    /// Have `place` open, without reading what it lists, and give the view it shows, which it
+    /// compiled to check it (see [`Koil::view`])
+    fn go_to(&mut self, place: Place) -> Result<View, OpenError> {
         let Location { dir, pattern, .. } = match place {
             Place::Location(location) => self.read_location(location, self.settings.regex),
             Place::Find(dir, words) => match self.read_location(dir, false) {
@@ -1266,14 +1266,19 @@ impl Koil {
                     pattern => OpenError::PatternInDrives(pattern.as_str().to_string()),
                 });
             }
-            pattern.matcher(&self.settings.find_skip)?;
         }
+        let matcher = (pattern.as_ref())
+            .map(|pattern| pattern.matcher(&self.settings.find_skip))
+            .transpose()?;
         if !self.is_dir(&dir) {
             return Err(self.not_a_dir(&dir));
         }
         self.current_dir = dir;
         self.pattern = pattern;
-        Ok(())
+        Ok(View {
+            base: self.current_dir.clone(),
+            matcher,
+        })
     }
 
     /// Run `actions` in order, then refresh, see [`Koil::apply`]
@@ -1521,13 +1526,6 @@ impl Koil {
         Ok(warning)
     }
 
-    /// Read [`Koil::current_listing`] for the open dir or pattern from the filesystem
-    fn read_listing(&mut self) -> Result<(), OpenError> {
-        let paths = self.read_view(&self.view())?;
-        self.list(paths);
-        Ok(())
-    }
-
     /// [`Koil::read_view`] of the open view, but if the open dir is gone (like after an
     /// apply), its closest parent that is a dir is opened instead, and if the open pattern goes
     /// over [`Limits`], its base dir is, with a warning that says so
@@ -1578,6 +1576,11 @@ impl Koil {
     /// A changed entry in the view stays too, even if it is hidden, so it is not taken for
     /// deleted in the next update
     pub(crate) fn list(&mut self, paths: Walked) {
+        self.list_in(paths, &self.view());
+    }
+
+    /// [`Koil::list`], where `view` is the open view, compiled already
+    pub(crate) fn list_in(&mut self, paths: Walked, view: &View) {
         self.dirs_seen = match self.shows_drives() {
             true => Vec::new(),
             false => (self.current_dir.ancestors())
@@ -1595,7 +1598,6 @@ impl Koil {
             }
         }
 
-        let view = self.view();
         for (&index, (before, _afters)) in &self.diff.with_id {
             if view.contains(before, self.ids[index].is_dir()) {
                 self.current_listing.insert(index);
@@ -1705,15 +1707,30 @@ impl Koil {
         if paths.is_empty() {
             return Vec::new();
         }
-        let found: Vec<(Option<usize>, PathBuf)> = {
-            let known: HashMap<&Path, usize> = (self.ids.iter().enumerate())
-                .map(|(index, path)| (path.as_path(), index))
-                .collect();
-            (paths.into_iter())
-                .map(|path| (known.get(path.as_path()).copied(), path))
-                .collect()
+        // the fewer are put in a map, and the others looked up in it, as `ids` only grows, and
+        // a preview lists a few hundred paths at each key (the last of two IDs of a path wins)
+        let found: Vec<Option<usize>> = match paths.len() < self.ids.len() {
+            true => {
+                let mut known: HashMap<&Path, Option<usize>> =
+                    paths.iter().map(|path| (path.as_path(), None)).collect();
+                for (index, path) in self.ids.iter().enumerate() {
+                    if let Some(found) = known.get_mut(path.as_path()) {
+                        *found = Some(index);
+                    }
+                }
+                paths.iter().map(|path| known[path.as_path()]).collect()
+            }
+            false => {
+                let known: HashMap<&Path, usize> = (self.ids.iter().enumerate())
+                    .map(|(index, path)| (path.as_path(), index))
+                    .collect();
+                paths
+                    .iter()
+                    .map(|path| known.get(path.as_path()).copied())
+                    .collect()
+            }
         };
-        (found.into_iter())
+        (found.into_iter().zip(paths))
             .map(|(index, path)| {
                 index.unwrap_or_else(|| {
                     self.ids.push(path);

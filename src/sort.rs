@@ -5,7 +5,7 @@ use crate::{Entry, Id, Koil, Pattern, Settings, is_hidden};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The order of [`Koil::listing`] (see [`Koil::compare`]): the dirs with IDs, the files with
@@ -337,6 +337,33 @@ impl Koil {
             size,
             rank: Rank::default(),
         }
+    }
+
+    /// What [`Koil::listing`] would sort a path that a walk found by, as an entry with an ID,
+    /// before it is listed (see [`Koil::preview`]): named `name`, a dir if `is_dir` (as
+    /// [`Metadata::is_dir`] says), with `meta` (read only if the listing is sorted by what is
+    /// on disk), and ranked by `ranks`, which [`Koil::ranks`] gives (asked once for all of them)
+    pub(crate) fn found_entry(
+        &self,
+        name: PathBuf,
+        is_dir: bool,
+        meta: Option<Metadata>,
+        ranks: Option<&Find>,
+    ) -> (Entry, OnDisk) {
+        // as `on_disk_of` has it, where a frontend gives no dir's size
+        let size = match self.sort().by {
+            SortBy::Size | SortBy::Disk if is_dir => None,
+            SortBy::Size => meta.map(|meta| meta.size),
+            SortBy::Disk => meta.and_then(|meta| meta.disk_size),
+            _ => None,
+        };
+        let disk = OnDisk {
+            meta,
+            size,
+            rank: ranks.map(|find| find.rank(&name)).unwrap_or_default(),
+        };
+        let id = Some(Id(0));
+        (Entry { id, name, is_dir }, disk)
     }
 
     /// See [`Koil::compare_with`], where `a_disk` and `b_disk` are what [`Koil::on_disk_of`]

@@ -12,6 +12,7 @@ use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::util::syntax;
 use regex_automata::{Anchored, Input};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -217,14 +218,22 @@ pub(crate) enum Matcher {
 impl Matcher {
     /// Whether `path`, relative to the base dir, matches (see [`Matcher::text`])
     fn is_match(&self, path: &Path, is_dir: bool) -> Result<bool, TooSlow> {
-        let text = self.text(path, is_dir);
+        self.is_match_text(&match_text(path, is_dir))
+    }
+
+    /// Whether the path whose [`match_text`] is `text` matches
+    pub(crate) fn is_match_text(&self, text: &str) -> Result<bool, TooSlow> {
+        let text: Cow<str> = match self {
+            Matcher::Glob { any_case: true, .. } => text.to_lowercase().into(),
+            _ => text.into(),
+        };
         match self {
             Matcher::Glob {
                 glob,
                 dirs_only: true,
                 ..
             } => Ok(text.strip_suffix('/').is_some_and(|t| glob.is_match(t))),
-            Matcher::Glob { glob, .. } => Ok(glob.is_match(&text)),
+            Matcher::Glob { glob, .. } => Ok(glob.is_match(&*text)),
             Matcher::Regex(regex) => regex.is_match(&text),
         }
     }
@@ -266,7 +275,7 @@ const DFA_SIZE_LIMIT: usize = 1 << 20;
 /// How many times a regex can go back over one path to try another way to match it, before it
 /// gives up ([`TooSlow`]): only one that looks around or back goes back at all, and far less
 /// than this, unless it can match the same text in very many ways, like `(a|aa)+(?<!a)`
-const BACKTRACK_LIMIT: usize = 100_000;
+pub(crate) const BACKTRACK_LIMIT: usize = 100_000;
 
 /// A compiled [`Pattern::Regex`]
 #[derive(Clone)]
@@ -545,7 +554,7 @@ impl<'a> Loosener<'a> {
 
 /// The text a pattern is matched against: `path` (relative to the base dir) with a `/` between
 /// its parts, and after it if it is a dir
-fn match_text(path: &Path, is_dir: bool) -> String {
+pub(crate) fn match_text(path: &Path, is_dir: bool) -> String {
     let parts: Vec<_> = path
         .components()
         .map(|c| c.as_os_str().to_string_lossy())
@@ -1115,11 +1124,10 @@ fn is_git_dir(item: &DirEntry, gitignore: bool) -> bool {
 
 /// Runs `visit` on every entry of `walk`, in this thread: the web has no others, and
 /// [`WalkBuilder::build_parallel`] always starts some
-#[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
 fn walk_in_order(
     mut walk: WalkBuilder,
     gitignore: bool,
-    visit: impl Fn(Result<DirEntry, ignore::Error>) -> WalkState,
+    mut visit: impl FnMut(Result<DirEntry, ignore::Error>) -> WalkState,
 ) {
     // the last dir `visit` skipped: the walk goes depth first, so a dir's entries come right
     // after it, and leaving them out here keeps it from going further into them
@@ -1137,6 +1145,18 @@ fn walk_in_order(
             WalkState::Continue => {}
             WalkState::Skip => *skipped.lock().unwrap() = dir,
             WalkState::Quit => break,
+        }
+    }
+}
+
+/// What a thread of a walk keeps, which it hands over as the walk is done with it (see
+/// [`Koil::walk_into`])
+struct Handed<'a, K>(Option<K>, &'a Mutex<Vec<K>>);
+
+impl<K> Drop for Handed<'_, K> {
+    fn drop(&mut self) {
+        if let Some(keeper) = self.0.take() {
+            self.1.lock().unwrap().push(keeper);
         }
     }
 }
@@ -1192,15 +1212,47 @@ impl Koil {
 
     /// [`Koil::walk`], without reading what is at each path
     pub(crate) fn walk_items(&self, view: &View) -> Result<Vec<DirEntry>, OpenError> {
-        fs::read_dir(&self.current_dir)?;
-        let max_depth = match &self.pattern {
+        let keep = |found: &mut Vec<DirEntry>, item: DirEntry, _is_dir: bool| found.push(item);
+        let found = self.walk_into(view, Vec::new, keep)?;
+        let mut found: Vec<DirEntry> = found.into_iter().flatten().collect();
+        // the walk runs on many threads (but on the web), in no order, and new IDs are given in
+        // this one; a dir's own entries have no `/` after the dir's, so their bytes are in the
+        // order of their parts, and comparing them so is faster (a dir of 260,000 files took
+        // most of a second)
+        match self.max_depth() {
+            Some(1) => found.sort_unstable_by(|a, b| {
+                let (a, b) = (a.path().as_os_str(), b.path().as_os_str());
+                a.as_encoded_bytes().cmp(b.as_encoded_bytes())
+            }),
+            _ => found.sort_unstable_by(|a, b| a.path().cmp(b.path())),
+        }
+        Ok(found)
+    }
+
+    /// How deep a walk of the open dir or pattern goes, `None` for all the way
+    fn max_depth(&self) -> Option<usize> {
+        match &self.pattern {
             None => Some(1),
             // without `**`, a glob can only match paths with as many parts as it has
             Some(Pattern::Glob(glob)) if !glob.contains("**") => {
                 Some(Path::new(glob).components().count())
             }
             Some(_) => None,
-        };
+        }
+    }
+
+    /// Walks as [`Koil::walk_items`] does, giving each path that `view` shows to `keep`, with
+    /// whether the walk takes it for a dir (a link is not one), and with what keeps them on the
+    /// thread it is found on (made by `new` for each), and returns those: each thread keeps
+    /// its own, as all of them taking turns at one took longer than walking, when most paths
+    /// match (the first letter of words to find)
+    pub(crate) fn walk_into<K: Send>(
+        &self,
+        view: &View,
+        new: impl Fn() -> K + Sync,
+        keep: impl Fn(&mut K, DirEntry, bool) + Sync,
+    ) -> Result<Vec<K>, OpenError> {
+        fs::read_dir(&self.current_dir)?;
         let (hidden, gitignore) = (self.settings.show_hidden, self.settings.respect_gitignore);
         let left_out = self.left_out();
         let mut walk = walker(
@@ -1208,14 +1260,14 @@ impl Koil {
             hidden || left_out.dots.is_some(),
             gitignore,
         );
-        walk.max_depth(max_depth);
+        walk.max_depth(self.max_depth());
 
         let prune = Prune::new(view);
         let (pattern, limits) = (self.pattern.as_ref(), self.limits);
-        let found = Mutex::new(Vec::new());
+        let kept = Mutex::new(Vec::new());
         let (searched, matched) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let over_limit = Mutex::new(None);
-        let visit = |item: Result<DirEntry, ignore::Error>| {
+        let visit = |item: Result<DirEntry, ignore::Error>, keeper: &mut K| {
             if self.stopped() {
                 return WalkState::Quit;
             }
@@ -1246,7 +1298,7 @@ impl Koil {
             };
             let matches = match shown {
                 true => {
-                    found.lock().unwrap().push(item);
+                    keep(keeper, item, is_dir);
                     matched.fetch_add(1, Ordering::Relaxed) + 1
                 }
                 false => matched.load(Ordering::Relaxed),
@@ -1262,28 +1314,22 @@ impl Koil {
                 false => WalkState::Continue,
             }
         };
-        #[cfg(not(target_os = "emscripten"))]
-        walk.build_parallel().run(|| Box::new(&visit));
-        #[cfg(target_os = "emscripten")]
-        walk_in_order(walk, gitignore, visit);
+        if cfg!(target_os = "emscripten") {
+            let mut keeper = new();
+            walk_in_order(walk, gitignore, |item| visit(item, &mut keeper));
+            kept.lock().unwrap().push(keeper);
+        } else {
+            walk.build_parallel().run(|| {
+                let (visit, mut handed) = (&visit, Handed(Some(new()), &kept));
+                Box::new(move |item| visit(item, handed.0.as_mut().unwrap()))
+            });
+        }
 
         if let Some(error) = over_limit.into_inner().unwrap() {
             return Err(error.into());
         }
         self.check_stopped()?;
-        let mut found = found.into_inner().unwrap();
-        // the walk runs on many threads (but on the web), in no order, and new IDs are given in
-        // this one; a dir's own entries have no `/` after the dir's, so their bytes are in the
-        // order of their parts, and comparing them so is faster (a dir of 260,000 files took
-        // most of a second)
-        match max_depth {
-            Some(1) => found.sort_unstable_by(|a, b| {
-                let (a, b) = (a.path().as_os_str(), b.path().as_os_str());
-                a.as_encoded_bytes().cmp(b.as_encoded_bytes())
-            }),
-            _ => found.sort_unstable_by(|a, b| a.path().cmp(b.path())),
-        }
-        Ok(found)
+        Ok(kept.into_inner().unwrap())
     }
 
     /// See [`seen_at`]

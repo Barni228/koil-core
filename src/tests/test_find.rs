@@ -544,6 +544,163 @@ fn test_find_preview() {
     assert_eq!(koil.save_state(), before);
 }
 
+/// What a preview shows first, of more than it lists, is what opening the words lists first,
+/// however they are sorted, and so is a preview from a walk made before
+#[test]
+fn test_find_preview_sorted() {
+    let (_tmp, root) = dir_with(&[
+        "a/xbob",
+        "a/bob",
+        "a/Bob.txt",
+        "a/bobs/x",
+        "z/",
+        "bob.txt",
+        "src/lib.rs",
+        "src/bob/main.rs",
+        "deep/er/bob",
+        "deep/er/b.txt",
+        ".hidden/bob",
+        ".bob",
+        "node_modules/bob",
+        "target/bob",
+        "my bob",
+    ]);
+    let now = SystemTime::now();
+    let files = ["a/xbob", "a/bob", "bob.txt", "deep/er/bob", "my bob"];
+    for (i, name) in files.into_iter().enumerate() {
+        let file = fs::File::options().write(true).open(root.join(name));
+        let time = now - Duration::from_secs(60 * i as u64);
+        file.unwrap().set_modified(time).unwrap();
+    }
+    fs::write(root.join("a/bob"), "bigger").unwrap();
+    // a link to a dir is listed as a dir
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("a/bobs"), root.join("bob link")).unwrap();
+    let sorted = |by, reverse, dirs_first| Settings {
+        find_sort: Sort {
+            by,
+            reverse,
+            dirs_first,
+        },
+        find_skip: vec!["node_modules".into(), "targ*/".into()],
+        ..Settings::default()
+    };
+    let all = [
+        sorted(SortBy::Match, false, true),
+        sorted(SortBy::Match, true, true),
+        sorted(SortBy::Name, false, true),
+        sorted(SortBy::Name, true, false),
+        sorted(SortBy::Extension, true, true),
+        sorted(SortBy::Size, false, true),
+        sorted(SortBy::Modified, true, false),
+        Settings {
+            show_hidden: true,
+            ..Settings::default()
+        },
+    ];
+    let words = [
+        "b",
+        "a bob",
+        "-a bob",
+        "*.txt",
+        "Bob",
+        "er/ b",
+        "\"my b",
+        ".bob",
+        "target",
+        "node_modules b",
+        "bob link",
+    ];
+    let koil = Koil::default();
+    for settings in all {
+        let stop = Arc::<AtomicBool>::default;
+        let index = koil.find_index(&root, settings.clone(), stop()).unwrap();
+        for words in words {
+            let mut opened = Koil::default();
+            opened.find_with(&root, words, settings.clone()).unwrap();
+            let listed = names_of(opened.listing());
+            // most words find more, which are cut
+            let (at, most) = (format!("{words:?}, {settings:?}"), 2);
+            let preview = koil.preview_find(&root, words, settings.clone(), most, stop());
+            let preview = preview.unwrap();
+            let indexed =
+                koil.preview_find_in(&index, &root, words, settings.clone(), most, stop());
+            assert_eq!(indexed.unwrap(), preview, "{at}");
+            assert_eq!(preview.count, listed.len(), "{at}");
+            let first = &listed[..most.min(listed.len())];
+            assert_eq!(names_of(preview.entries), first, "{at}");
+        }
+    }
+}
+
+/// A walk made once has what words find, until it is made again
+#[test]
+fn test_find_index() {
+    let (_tmp, root) = dir_with(&["a/bob", "b/bob.txt", ".hidden/bob", "skipped/bob"]);
+    let settings = Settings {
+        find_skip: vec!["skipped".into()],
+        ..Settings::default()
+    };
+    let koil = Koil::default();
+    let stop = Arc::<AtomicBool>::default;
+    let index = koil.find_index(&root, settings.clone(), stop()).unwrap();
+    assert_eq!(index.dir(), root);
+    // hidden entries and skipped names are left out, which words that name them find walking
+    assert_eq!(index.len(), 4);
+    let found = |index: &FindIndex, words: &str, settings: Settings| {
+        let preview = koil.preview_find_in(index, &root, words, settings, 10, stop());
+        names_of(preview.unwrap().entries)
+    };
+    assert_eq!(
+        found(&index, "bob", settings.clone()),
+        ["a/bob", "b/bob.txt"]
+    );
+    assert_eq!(
+        found(&index, "skipped bob", settings.clone()),
+        ["skipped/bob"]
+    );
+    assert_eq!(
+        found(&index, ".hidden bob", settings.clone()),
+        [".hidden/bob"]
+    );
+    let hidden = Settings {
+        show_hidden: true,
+        ..settings.clone()
+    };
+    assert_eq!(found(&index, "hidden bob", hidden), [".hidden/bob"]);
+    // what changed since is not found, and what is gone is not listed
+    fs::remove_file(root.join("a/bob")).unwrap();
+    fs::write(root.join("bob"), "").unwrap();
+    let preview = koil.preview_find_in(&index, &root, "bob", settings.clone(), 10, stop());
+    let preview = preview.unwrap();
+    assert_eq!(names_of(preview.entries), ["b/bob.txt"]);
+    assert_eq!(preview.count, 1);
+    // another dir is walked
+    let other = koil.preview_find_in(&index, root.join("a"), "bob", settings.clone(), 10, stop());
+    assert_eq!(other.unwrap().count, 0);
+    // a new dir, not made yet, has nothing in it
+    let mut made = Koil::default();
+    made.open(&root).unwrap();
+    let mut entries = made.listing();
+    entries.push(without_id("new/"));
+    made.update(&entries).unwrap();
+    let new = made.find_index(root.join("new"), settings.clone(), stop());
+    assert!(new.unwrap().is_empty());
+    // it is stopped
+    let stopped = || Arc::new(AtomicBool::new(true));
+    let interrupted =
+        |error| matches!(error, OpenError::Io(e) if e.kind() == io::ErrorKind::Interrupted);
+    assert!(interrupted(
+        koil.find_index(&root, settings.clone(), stopped())
+            .unwrap_err()
+    ));
+    let preview = koil.preview_find_in(&index, &root, "bob", settings, 10, stopped());
+    assert!(interrupted(preview.unwrap_err()));
+    // words are found in a dir
+    let in_file = koil.find_index(root.join("bob"), Settings::default(), stop());
+    assert!(matches!(in_file, Err(OpenError::NotADirectory(_))));
+}
+
 /// What words find is edited as any listing, and followed on disk
 #[test]
 fn test_find_edit_and_sync() {

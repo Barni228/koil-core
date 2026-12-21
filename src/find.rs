@@ -1,7 +1,6 @@
 //! Finding files and dirs by words in their paths, see [`Pattern::Find`](crate::Pattern::Find)
 
 use crate::location::escape_special;
-use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::Path;
 
@@ -72,6 +71,12 @@ fn escape_regex(text: &str) -> String {
     quotes(escape_special(text, true))
 }
 
+/// The names in `names` (see [`Settings::find_skip`](crate::Settings::find_skip)) as words to
+/// leave out
+fn skip_words(names: &[String]) -> impl Iterator<Item = Word> {
+    names.iter().filter_map(|name| Word::name(name))
+}
+
 impl Find {
     /// The words in `text`: split at spaces, where `"` quotes (to the end, if it is not closed
     /// yet), so a space, `-`, `*` or `/` in it is only that
@@ -126,13 +131,32 @@ impl Find {
         }
         let lower =
             |word: &Word| -> Vec<String> { word.pieces.iter().map(|p| p.to_lowercase()).collect() };
-        let names = names.iter().filter_map(|name| Word::name(name));
-        let names: Vec<Word> = names
+        let names: Vec<Word> = skip_words(names)
             .filter(|name| !self.words.iter().any(|word| lower(word) == lower(name)))
             .filter(|name| !self.without.contains(name))
             .collect();
         self.without.extend(names);
         self
+    }
+
+    /// Whether it leaves out every name of `names` (see [`Find::skipping`], which leaves out
+    /// only those that are not one of its words)
+    pub(crate) fn skips_all(&self, names: &[String]) -> bool {
+        skip_words(names).all(|name| self.without.contains(&name))
+    }
+
+    /// The regex of every path, but what is in a name of `names` (see [`Find::skipping`]):
+    /// what words can find there, whatever they are, but a word that is one of those names
+    pub(crate) fn skip_regex(names: &[String]) -> String {
+        let find = Find {
+            words: Vec::new(),
+            without: skip_words(names).collect(),
+        };
+        // a name can have a new line in it, which `.` does not match
+        match find.without.is_empty() {
+            true => "(?s:.*)".to_string(),
+            false => find.regex().strip_suffix(".*").unwrap().to_string() + "(?s:.*)",
+        }
     }
 
     /// The regex that matches what it finds, see [`Pattern::to_regex`](crate::Pattern::to_regex)
@@ -262,28 +286,35 @@ impl Find {
     /// How well it finds `path` (relative to the dir it searches), the best first
     /// Without a word that is a part of a name (`*.rs`), all are the same, as no name has more
     /// of it than another
+    /// It is asked of every path found, which can be 200,000 for the first letter, so it makes
+    /// nothing new for one, as each name and word copied took longer than the walk
     pub(crate) fn rank(&self, path: &Path) -> Rank {
-        let names: Vec<String> = (path.iter())
-            .map(|name| OsStr::to_string_lossy(name).into_owned())
-            .collect();
-        let Some((name, dirs)) = names.split_last() else {
+        let mut parts = path.iter();
+        let Some(name) = parts.next_back() else {
             return Rank::default();
         };
-        let mut ranks: Vec<usize> = (self.words.iter())
-            .filter(|word| !word.has_wildcard())
-            .map(|word| {
-                // of `src/lib`, `lib` is in the name
-                let text = word.pieces[0].rsplit('/').next().unwrap_or_default();
-                let in_dirs = || dirs.iter().filter_map(|dir| rank_in(dir, text)).min();
-                rank_in(name, text).unwrap_or_else(|| INSIDE + 1 + in_dirs().unwrap_or(INSIDE))
-            })
-            .collect();
-        match ranks.pop() {
+        let name = name.to_string_lossy();
+        let dirs = parts;
+        // of the words without a `*`, the last one's and the others' added up
+        let (mut last, mut others) = (None, 0);
+        for word in self.words.iter().filter(|word| !word.has_wildcard()) {
+            // of `src/lib`, `lib` is in the name
+            let text = word.pieces[0].rsplit('/').next().unwrap_or_default();
+            let in_dirs = || {
+                (dirs.clone())
+                    .filter_map(|dir| rank_in(&dir.to_string_lossy(), text))
+                    .min()
+            };
+            let rank =
+                rank_in(&name, text).unwrap_or_else(|| INSIDE + 1 + in_dirs().unwrap_or(INSIDE));
+            others += last.replace(rank).unwrap_or(0);
+        }
+        match last {
             None => Rank::default(),
             Some(last) => Rank {
                 last,
-                others: ranks.iter().sum(),
-                depth: dirs.len(),
+                others,
+                depth: dirs.count(),
                 length: name.chars().count(),
             },
         }
@@ -311,6 +342,43 @@ const INSIDE: usize = 4;
 /// 2 a whole word in it, 3 the start of one, or else [`INSIDE`], `None` if it does not have it
 /// A word also starts at an uppercase letter after a lowercase one (`ListView`)
 fn rank_in(name: &str, word: &str) -> Option<usize> {
+    match name.is_ascii() && word.is_ascii() {
+        true => rank_in_ascii(name.as_bytes(), word.as_bytes()),
+        false => rank_in_chars(name, word),
+    }
+}
+
+/// [`rank_in`] of an ASCII `name` and `word`, as almost every one is, which it compares as
+/// bytes, as it is asked of every path found
+fn rank_in_ascii(name: &[u8], word: &[u8]) -> Option<usize> {
+    if word.is_empty() {
+        return Some(INSIDE);
+    }
+    let edge = |at: usize| match (at.checked_sub(1).and_then(|i| name.get(i)), name.get(at)) {
+        (Some(before), Some(after)) => {
+            !before.is_ascii_alphanumeric()
+                || !after.is_ascii_alphanumeric()
+                || before.is_ascii_lowercase() && after.is_ascii_uppercase()
+        }
+        _ => true,
+    };
+    (name.windows(word.len()).enumerate())
+        .filter(|(_, part)| part.eq_ignore_ascii_case(word))
+        .map(|(start, _)| {
+            let end = start + word.len();
+            match (start, name.get(end)) {
+                (0, None) => 0,
+                (0, Some(b'.')) => 1,
+                _ if edge(start) && edge(end) => 2,
+                _ if edge(start) => 3,
+                _ => INSIDE,
+            }
+        })
+        .min()
+}
+
+/// [`rank_in`] of any `name` and `word`, by characters
+fn rank_in_chars(name: &str, word: &str) -> Option<usize> {
     let name: Vec<char> = name.chars().collect();
     let lower = |c: &char| c.to_lowercase().next().unwrap_or(*c);
     let folded: Vec<char> = name.iter().map(lower).collect();
@@ -340,4 +408,35 @@ fn rank_in(name: &str, word: &str) -> Option<usize> {
             }
         })
         .min()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Comparing bytes ranks an ASCII name as comparing characters does
+    #[test]
+    fn rank_in_ascii_as_chars() {
+        let names = [
+            "bob", "Bob.txt", "bobcat", "a_bob", "ListView", "listview", "xBOBx", "BOBcat",
+            "my-bob-2", "BoB", ".bob", "bob.", "abobab", "", "b", "x9bob9", "aBob",
+        ];
+        let words = [
+            "bob",
+            "BOB",
+            "view",
+            "b",
+            "",
+            "bob.txt",
+            "x",
+            "9bob",
+            "longer than it",
+        ];
+        for name in names {
+            for word in words {
+                let (bytes, chars) = (rank_in(name, word), rank_in_chars(name, word));
+                assert_eq!(bytes, chars, "{word:?} in {name:?}");
+            }
+        }
+    }
 }
