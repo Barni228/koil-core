@@ -258,6 +258,10 @@ pub struct Preview {
     pub entries: Vec<Entry>,
     /// How many there are
     pub count: usize,
+    /// The user's `Library` on macOS, when nothing was found and it was not searched (see
+    /// [`Koil::not_searched`]), as what is looked for may be there: a frontend can say so
+    /// then. `None` when something was found, as it would build the pattern's DFA again
+    pub not_searched: Option<PathBuf>,
 }
 
 /// What [`Koil::apply`] or [`Koil::undo`] did
@@ -521,9 +525,14 @@ impl Koil {
         koil.check_stopped()?;
         let mut entries = koil.listing();
         let count = entries.len() + cut;
+        let not_searched = (count == 0).then(|| koil.not_searched()).flatten();
         entries.truncate(most);
         entries.iter_mut().for_each(|entry| entry.id = None);
-        Ok(Preview { entries, count })
+        Ok(Preview {
+            entries,
+            count,
+            not_searched,
+        })
     }
 
     /// The currently open directory as an absolute path, or the base dir of [`Koil::pattern`]

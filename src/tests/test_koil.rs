@@ -2729,6 +2729,29 @@ fn test_library_not_searched() {
     assert_eq!(all(&["docs/b.txt"], false), listed("{docs,src}/**/*.txt"));
 }
 
+/// A preview says that `Library` is not searched only when it found nothing
+#[test]
+fn test_library_preview() {
+    let (_temp, koil) = home_koil(Settings::default(), "");
+    let root = koil.current_dir().to_path_buf();
+    let preview = |location: &str| {
+        (koil.preview(root.join(location), Settings::default(), 10, Arc::default()))
+            .unwrap()
+            .not_searched
+    };
+    let find = |words: &str| {
+        (koil.preview_find(&root, words, Settings::default(), 10, Arc::default()))
+            .unwrap()
+            .not_searched
+    };
+    assert_eq!(preview("**/e.txt"), koil.library);
+    assert_eq!(find("e.txt"), koil.library);
+    assert_eq!(preview("**/*.txt"), None);
+    assert_eq!(find("txt"), None);
+    // nothing found, but nothing in it can match either
+    assert_eq!(preview("{docs,src}/**/e.txt"), None);
+}
+
 #[test]
 fn test_library_regex() {
     let listed = |pattern: &str| home_listing(regex(), pattern);
