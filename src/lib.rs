@@ -38,7 +38,7 @@ pub use error::{
 };
 pub use location::{Completion, Location};
 pub use pattern::{Limits, Pattern};
-pub use preview::FindIndex;
+pub use preview::{FindDir, FindIndex};
 use sort::OnDisk;
 pub use sort::{Metadata, Sort, SortBy, disk_size};
 pub use sync::{Conflict, ConflictKind, Edit, Synced, Watched};
@@ -506,6 +506,22 @@ impl Koil {
         stop: Arc<AtomicBool>,
     ) -> Result<FindIndex, OpenError> {
         self.index_find(dir.as_ref(), settings, stop)
+    }
+
+    /// Every dir that [`Koil::find`] looks for words in, in `dir` (read as it reads it) with
+    /// `settings`, and how many entries each has, until `stop` is set (see [`Koil::until`]):
+    /// what makes finding there slow, so a frontend can tell what [`Settings::find_skip`] could
+    /// leave out
+    /// They are in the order of their paths, so what is in a dir comes right after it, and
+    /// `dir` is the first. It has no limit on how many paths it reads, as those who need it
+    /// most are over [`Limits::searched`]
+    pub fn find_dirs<P: AsRef<Path>>(
+        &self,
+        dir: P,
+        settings: Settings,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<FindDir>, OpenError> {
+        self.dirs_to_find_in(dir.as_ref(), settings, stop)
     }
 
     /// [`Koil::preview_find`] from `index` ([`Koil::find_index`]), which takes a few

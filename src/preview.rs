@@ -115,6 +115,15 @@ impl FindIndex {
     }
 }
 
+/// A dir that words to find are looked for in, see [`Koil::find_dirs`]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindDir {
+    /// Relative to the dir they are found in, and empty for that one
+    pub path: PathBuf,
+    /// How many entries it has itself (not those in the dirs in it), but those left out
+    pub entries: u64,
+}
+
 /// What a preview found: a path from a walk, or one of a [`FindIndex`]
 trait Found {
     /// Its whole path
@@ -329,11 +338,7 @@ impl Koil {
         if !koil.current_dir.is_dir() {
             return Ok(index);
         }
-        let skip = Pattern::Regex(Find::skip_regex(&koil.settings.find_skip));
-        let view = View {
-            base: koil.current_dir.clone(),
-            matcher: Some(skip.matcher(&[])?),
-        };
+        let view = koil.all_found()?;
         let keep = |index: &mut FindIndex, item: DirEntry, is_dir: bool| {
             let path = item.path().strip_prefix(&koil.current_dir).unwrap();
             index.push(path, is_dir, item.path_is_symlink());
@@ -342,6 +347,56 @@ impl Koil {
             index.append(part);
         }
         Ok(index)
+    }
+
+    /// Every path in the open dir that any words can find, whatever they are
+    fn all_found(&self) -> Result<View, OpenError> {
+        let skip = Pattern::Regex(Find::skip_regex(&self.settings.find_skip));
+        Ok(View {
+            base: self.current_dir.clone(),
+            matcher: Some(skip.matcher(&[])?),
+        })
+    }
+
+    /// See [`Koil::find_dirs`]
+    pub(crate) fn dirs_to_find_in(
+        &self,
+        dir: &Path,
+        settings: Settings,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<FindDir>, OpenError> {
+        let mut koil = self.preview_copy(settings, stop);
+        koil.limits.searched = usize::MAX;
+        koil.go_to(Place::Find(dir, ""))?;
+        if !koil.current_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        // each thread has some of a dir's entries, or all but the dir itself
+        let keep = |dirs: &mut HashMap<PathBuf, u64>, item: DirEntry, is_dir: bool| {
+            let parent = item.path().parent().unwrap();
+            match dirs.get_mut(parent) {
+                Some(entries) => *entries += 1,
+                None => drop(dirs.insert(parent.to_path_buf(), 1)),
+            }
+            if is_dir {
+                dirs.entry(item.into_path()).or_default();
+            }
+        };
+        let mut dirs = HashMap::from([(koil.current_dir.clone(), 0)]);
+        for part in koil.walk_into(&koil.all_found()?, HashMap::new, keep)? {
+            for (dir, entries) in part {
+                *dirs.entry(dir).or_default() += entries;
+            }
+        }
+        let relative = |dir: PathBuf| dir.strip_prefix(&koil.current_dir).unwrap().to_path_buf();
+        let mut dirs: Vec<FindDir> = (dirs.into_iter())
+            .map(|(dir, entries)| FindDir {
+                path: relative(dir),
+                entries,
+            })
+            .collect();
+        dirs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(dirs)
     }
 
     /// See [`Koil::preview_find_in`]

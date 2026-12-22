@@ -636,6 +636,77 @@ fn test_find_preview_sorted() {
 
 /// A walk made once has what words find, until it is made again
 #[test]
+fn test_find_dirs() {
+    let (_tmp, root) = dir_with(&[
+        "a/1",
+        "a/2",
+        "a/b/3",
+        "a-b/4",
+        "empty/",
+        ".hidden/5",
+        "repo/.git/",
+        "repo/out/6",
+        "skipped/7",
+    ]);
+    fs::write(root.join("repo/.gitignore"), "out").unwrap();
+    // more than words could be found in
+    let limits = Limits {
+        searched: 1,
+        ..Limits::default()
+    };
+    let koil = Koil::builder().limits(limits).build();
+    let stop = Arc::<AtomicBool>::default;
+    let dirs = |settings: Settings| -> Vec<(String, u64)> {
+        let settings = Settings {
+            find_skip: vec!["skipped".into()],
+            ..settings
+        };
+        let dirs = koil.find_dirs(&root, settings, stop()).unwrap();
+        (dirs.into_iter())
+            .map(|dir| (with_slashes(&dir.path).display().to_string(), dir.entries))
+            .collect()
+    };
+    let named = |dirs: &[(&str, u64)]| -> Vec<(String, u64)> {
+        dirs.iter().map(|&(dir, n)| (dir.to_string(), n)).collect()
+    };
+    // what is in a dir comes right after it (`a-b` after all of `a`)
+    assert_eq!(
+        dirs(Settings::default()),
+        named(&[
+            ("", 4),
+            ("a", 3),
+            ("a/b", 1),
+            ("a-b", 1),
+            ("empty", 0),
+            ("repo", 1),
+            ("repo/out", 1),
+        ])
+    );
+    let shown = Settings {
+        show_hidden: true,
+        respect_gitignore: true,
+        ..Settings::default()
+    };
+    let shown = dirs(shown);
+    assert!(shown.contains(&(".hidden".into(), 1)), "{shown:?}");
+    // only its `.gitignore` is left in it
+    assert_eq!(shown.last(), Some(&("repo".into(), 1)));
+
+    let stopped = Arc::new(AtomicBool::new(true));
+    assert!(koil.find_dirs(&root, Settings::default(), stopped).is_err());
+    // a dir that is not there is an error, as for words, and a new one has nothing in it yet
+    let gone = koil.find_dirs(root.join("new"), Settings::default(), stop());
+    assert!(matches!(gone, Err(OpenError::NotFound(_))), "{gone:?}");
+    let mut made = Koil::default();
+    made.open(&root).unwrap();
+    let mut entries = made.listing();
+    entries.push(without_id("new/"));
+    made.update(&entries).unwrap();
+    let new = made.find_dirs(root.join("new"), Settings::default(), stop());
+    assert_eq!(new.unwrap(), []);
+}
+
+#[test]
 fn test_find_index() {
     let (_tmp, root) = dir_with(&["a/bob", "b/bob.txt", ".hidden/bob", "skipped/bob"]);
     let settings = Settings {
