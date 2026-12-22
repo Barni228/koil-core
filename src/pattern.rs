@@ -961,10 +961,14 @@ impl LeftOut {
     }
 
     /// Whether a walk never gets to `path`, a file or a dir, which may be gone
+    /// What Windows hides `path` itself by is not asked, as that may have just changed
     pub(crate) fn has(&self, path: &Path) -> bool {
         let Ok(inside) = path.strip_prefix(&self.base) else {
             return false;
         };
+        if self.hides && self.in_hidden_dir(inside) {
+            return true;
+        }
         let takes =
             |walks: &dyn Fn(bool) -> (bool, bool)| walks(true) != (false, false) || walks(false).0;
         let hidden = self.hides
@@ -974,6 +978,30 @@ impl LeftOut {
         let in_library = (self.library.as_ref())
             .is_some_and(|library| !takes(&|is_dir| library.walks(path, is_dir)));
         hidden || in_library
+    }
+
+    /// Whether `inside` (relative to the base dir) is in a dir that Windows hides by its
+    /// attributes, like the user's `AppData`, where apps write all the time: a walk does not go
+    /// into one (see [`Dots::walks`]), unless its name starts with a `.`, which goes by that
+    #[cfg(windows)]
+    fn in_hidden_dir(&self, inside: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        let hides = |dir: &Path| {
+            !dir.file_name().is_some_and(is_hidden)
+                && (self.base.join(dir).symlink_metadata())
+                    .is_ok_and(|meta| meta.file_attributes() & HIDDEN != 0)
+        };
+        // from the top, as most of what changes in a home dir is in the first one
+        let dirs: Vec<&Path> = inside.ancestors().skip(1).collect();
+        (dirs.into_iter().rev())
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(hides)
+    }
+
+    /// Only Windows hides by attributes
+    #[cfg(not(windows))]
+    fn in_hidden_dir(&self, _inside: &Path) -> bool {
+        false
     }
 }
 
@@ -987,12 +1015,14 @@ pub(crate) fn user_library() -> Option<PathBuf> {
     Some(dunce::canonicalize(home).ok()?.join("Library"))
 }
 
+/// `FILE_ATTRIBUTE_HIDDEN`
+#[cfg(windows)]
+const HIDDEN: u32 = 0x2;
+
 /// Whether Windows hides `item` by its attributes, as [`walker`] does without hidden entries
 #[cfg(windows)]
 fn hidden_attribute(item: &ignore::DirEntry) -> bool {
     use std::os::windows::fs::MetadataExt;
-    /// `FILE_ATTRIBUTE_HIDDEN`
-    const HIDDEN: u32 = 0x2;
     (item.metadata()).is_ok_and(|m| m.file_attributes() & HIDDEN != 0)
 }
 

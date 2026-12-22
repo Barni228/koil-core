@@ -563,6 +563,52 @@ fn test_watched() {
     assert!(!watched.affects(&root.join("d/main.rs")));
 }
 
+/// What is in a dir that Windows hides by its attributes is not searched, so what apps write
+/// there (`AppData`, in a home dir) changes nothing
+#[cfg(windows)]
+#[test]
+fn test_watched_hidden_by_attribute() {
+    let (_tmp, root) = setup();
+    fs::create_dir_all(root.join("app/deep")).unwrap();
+    fs::write(root.join("app/deep/main.rs"), "").unwrap();
+    let attrib = |flag: &str| {
+        let mut command = std::process::Command::new("attrib");
+        assert!(
+            command
+                .arg(flag)
+                .arg(root.join("app"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let inside = root.join("app/deep/main.rs");
+    let mut koil = open(&root);
+    for pattern in ["**/*.rs", "{**/*.rs,**/.env}"] {
+        attrib("-h");
+        koil.open(&root).unwrap();
+        koil.open(pattern).unwrap();
+        assert!(koil.watched().affects(&inside), "{pattern}");
+        assert_eq!(1, koil.listing().len(), "{pattern}");
+
+        attrib("+h");
+        // the dir itself may have been hidden just now
+        assert!(koil.watched().affects(&root.join("app")), "{pattern}");
+        assert!(!koil.watched().affects(&inside), "{pattern}");
+        // also once it is gone
+        assert!(!koil.watched().affects(&root.join("app/gone/x.rs")));
+        assert!(koil.watched().affects(&root.join("d/x.rs")));
+        koil.refresh().unwrap();
+        assert_eq!(0, koil.listing().len(), "{pattern}");
+    }
+    let settings = Settings {
+        show_hidden: true,
+        ..Settings::default()
+    };
+    koil.set_settings(settings).unwrap();
+    assert!(koil.watched().affects(&inside));
+}
+
 #[test]
 fn test_sync_follows_applied() {
     let (_tmp, root) = setup();
