@@ -592,6 +592,7 @@ fn test_find_preview_sorted() {
         sorted(SortBy::Name, true, false),
         sorted(SortBy::Extension, true, true),
         sorted(SortBy::Size, false, true),
+        sorted(SortBy::Items, false, false),
         sorted(SortBy::Modified, true, false),
         Settings {
             show_hidden: true,

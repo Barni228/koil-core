@@ -15,7 +15,7 @@
 
 ## Done
 
-- [x] Allow different sorting (by name, natural, extension, size, modified, created, accessed)
+- [x] Allow different sorting (by name, natural, extension, size, items, modified, created, accessed)
 - [x] Allow rejecting some actions while keeping others (in confirm dialog)
 - [x] Handle cases where file system changes while this is still running (open koil, then create new file)
 - [x] Warn user about creating files with weird names (like `:^&<here>`)

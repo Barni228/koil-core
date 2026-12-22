@@ -113,9 +113,10 @@ temporary name.
   shown (`Settings`). A hidden entry is still shown while it has pending changes, so a
   change is never lost, and a glob shows the ones it names with a `.` (see above).
 - **Sorting.** The listing can be sorted by name, by name as people sort it (`a2` before
-  `a10`), by extension, size, size on disk (`disk_size`), or when entries were modified,
-  created or accessed, either way round (`Settings::sort`). Dirs stay first. `metadata` gives what it is sorted by, for
-  a frontend to show, and `compare` where an entry goes.
+  `a10`), by extension, size, size on disk (`disk_size`), how many items are in the dirs, or
+  when entries were modified, created or accessed, either way round (`Settings::sort`). Dirs
+  stay first. `metadata` gives what it is sorted by, for a frontend to show, and `compare`
+  where an entry goes.
 - **Undo.** Deleted paths are moved to the system trash, not removed. `undo` brings them
   back and moves created paths to the trash. Every apply is kept in `history` (which a
   frontend can keep across sessions with `set_history`), and `undo_only` undoes any of

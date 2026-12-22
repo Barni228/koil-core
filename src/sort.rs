@@ -22,7 +22,8 @@ pub struct Sort {
     pub reverse: bool,
     /// Dirs before files (the default), else sorted together, like `1/`, `2.txt`, `3/`
     /// By [`SortBy::Size`] or [`SortBy::Disk`], the dirs whose sizes are not known (only how
-    /// many entries they have, see [`Koil::listing_with`]) go after the files
+    /// many entries they have, see [`Koil::listing_with`]) go after the files, and by
+    /// [`SortBy::Items`] all of them go before the files, which have none
     pub dirs_first: bool,
 }
 
@@ -55,6 +56,10 @@ pub enum SortBy {
     /// [`SortBy::Size`]
     /// On Windows it is much slower to read, as every file is opened
     Disk,
+    /// The dirs with the most in them first: every entry in one, and in the dirs in it, if a
+    /// frontend counts them (see [`Koil::listing_with`]), or else, after those, how many it has
+    /// itself. A file has none, so the files go after the dirs, by name
+    Items,
     /// Last modified first
     Modified,
     /// Last created first, on filesystems that keep it
@@ -78,9 +83,15 @@ impl SortBy {
         )
     }
 
+    /// Whether it sorts the dirs by what is in them, which a frontend counts (see
+    /// [`Koil::listing_with`])
+    pub(crate) fn counts_dirs(self) -> bool {
+        matches!(self, SortBy::Size | SortBy::Disk | SortBy::Items)
+    }
+
     /// How `a` (with `a_meta`) and `b` (with `b_meta`) compare by this alone, in its own
-    /// direction (newest first), what is not known last, and by a size, how the dirs whose
-    /// sizes are the same, or not known, do (see [`OnDisk::size`])
+    /// direction (newest first), what is not known last, and by what dirs have in them, how
+    /// those with the same, or not counted, do (see [`OnDisk::size`])
     fn compare(
         self,
         a: &Entry,
@@ -91,7 +102,7 @@ impl SortBy {
         let key = |meta: Option<&Metadata>| {
             let meta = meta?;
             match self {
-                SortBy::Size | SortBy::Disk => meta.entries.map(u128::from),
+                SortBy::Size | SortBy::Disk | SortBy::Items => meta.entries.map(u128::from),
                 SortBy::Modified => since_epoch(meta.modified),
                 SortBy::Created => since_epoch(meta.created),
                 SortBy::Accessed => since_epoch(meta.accessed),
@@ -161,7 +172,7 @@ pub struct Metadata {
     /// The size in bytes
     pub size: u64,
     /// How many entries a dir has (without hidden ones, unless [`Settings::show_hidden`] is on),
-    /// only counted when sorting by [`SortBy::Size`] or [`SortBy::Disk`]
+    /// only counted when sorting by [`SortBy::Size`], [`SortBy::Disk`] or [`SortBy::Items`]
     pub entries: Option<u64>,
     /// The space it takes on disk (see [`disk_size`]), only read when sorting by
     /// [`SortBy::Disk`]
@@ -174,8 +185,8 @@ pub struct Metadata {
 
 impl Metadata {
     /// What `meta` (of `path`, the link itself for a link) says, how many entries a dir has
-    /// (as `settings` show them) if the listing is sorted `by` size (or size on disk), and the
-    /// space it takes on disk if it is sorted by that
+    /// (as `settings` show them) if the listing is sorted `by` what is in the dirs (see
+    /// [`SortBy::counts_dirs`]), and the space it takes on disk if it is sorted by that
     pub(crate) fn new(
         path: &Path,
         meta: &fs::Metadata,
@@ -184,7 +195,7 @@ impl Metadata {
     ) -> Metadata {
         let is_dir = meta.is_dir() || meta.file_type().is_symlink() && path.is_dir();
         let shown = |name: &OsStr| settings.show_hidden || !is_hidden(name);
-        let entries = (is_dir && matches!(by, SortBy::Size | SortBy::Disk))
+        let entries = (is_dir && by.counts_dirs())
             .then(|| fs::read_dir(path).ok())
             .flatten()
             .map(|entries| entries.flatten().filter(|e| shown(&e.file_name())).count() as u64);
@@ -257,7 +268,7 @@ pub(crate) struct OnDisk {
     /// `None` if the entry is new, or the listing is sorted by its name
     meta: Option<Metadata>,
     /// Only by [`SortBy::Size`] or [`SortBy::Disk`]: a file's own, or a dir's if a frontend
-    /// gives it
+    /// gives it, and by [`SortBy::Items`], how many a dir has in it, if a frontend gives that
     size: Option<u64>,
     /// How well it is found, the same for all unless they are sorted by that (see
     /// [`Koil::ranks`])
@@ -327,7 +338,7 @@ impl Koil {
         let meta = self.metadata(id);
         let is_dir = meta.map_or(entry.is_dir, |meta| meta.is_dir);
         let size = match by {
-            SortBy::Size | SortBy::Disk if is_dir => self.path_of(id).and_then(dir_size),
+            _ if is_dir && by.counts_dirs() => self.path_of(id).and_then(dir_size),
             SortBy::Size => meta.map(|meta| meta.size),
             SortBy::Disk => meta.and_then(|meta| meta.disk_size),
             _ => None,
@@ -352,7 +363,7 @@ impl Koil {
     ) -> (Entry, OnDisk) {
         // as `on_disk_of` has it, where a frontend gives no dir's size
         let size = match self.sort().by {
-            SortBy::Size | SortBy::Disk if is_dir => None,
+            _ if is_dir => None,
             SortBy::Size => meta.map(|meta| meta.size),
             SortBy::Disk => meta.and_then(|meta| meta.disk_size),
             _ => None,
@@ -389,14 +400,17 @@ impl Koil {
             None => 2,
         };
         // how many entries a dir has does not compare to a file's size, so sorted with the
-        // files, the dirs whose sizes are not known go after them (new entries are sorted by
-        // name)
-        let sized = matches!(by, SortBy::Size | SortBy::Disk);
-        let kind = |e: &Entry| sized && e.is_dir && e.id.is_some();
+        // files, the dirs whose sizes are not known go after them, but by what is in them, the
+        // files do, as they have nothing (new entries are sorted by name)
+        let last = |e: &Entry| match by {
+            SortBy::Size | SortBy::Disk => e.is_dir && e.id.is_some(),
+            SortBy::Items => !e.is_dir && e.id.is_some(),
+            _ => false,
+        };
         group(a).cmp(&group(b)).then_with(|| {
             // the biggest first, and what is not known (or not sorted by) last
             let order = (b_disk.size.cmp(&a_disk.size))
-                .then_with(|| kind(a).cmp(&kind(b)))
+                .then_with(|| last(a).cmp(&last(b)))
                 .then_with(|| a_disk.rank.cmp(&b_disk.rank))
                 .then_with(|| by.compare(a, a_disk.meta.as_ref(), b, b_disk.meta.as_ref()))
                 .then_with(|| a.name.cmp(&b.name));

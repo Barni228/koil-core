@@ -578,12 +578,12 @@ impl Koil {
         self.listing_with(|_| None)
     }
 
-    /// [`Koil::listing`], but sorted by size (or size on disk, see [`SortBy`]), a dir goes by
-    /// what `dir_size` gives for its path, as koil does not count what is inside one: with
-    /// [`Sort::dirs_first`] among the dirs, else among the files too. Where that is `None` (a
-    /// frontend has not counted it yet), it goes after those that have a size, by how many
-    /// entries it has, as all of them do in [`Koil::listing`]
-    /// It is asked for each dir once, and only when the listing is sorted by a size
+    /// [`Koil::listing`], but sorted by size (or size on disk, or how many items are in the
+    /// dirs, see [`SortBy`]), a dir goes by what `dir_size` gives for its path, as koil does not
+    /// count what is inside one: with [`Sort::dirs_first`] among the dirs, else among the files
+    /// too. Where that is `None` (a frontend has not counted it yet), it goes after those that
+    /// have one, by how many entries it has, as all of them do in [`Koil::listing`]
+    /// It is asked for each dir once, and only when the listing is sorted by one of those
     pub fn listing_with(&self, dir_size: impl Fn(&Path) -> Option<u64>) -> Vec<Entry> {
         self.listing_in(&self.view(), dir_size)
     }

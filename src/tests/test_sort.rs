@@ -270,6 +270,45 @@ fn test_disk_size() {
 }
 
 #[test]
+fn test_sort_by_items() {
+    let (_tmp, root) = setup();
+    // the dirs by their entries, and the files, which have none, by name, also when they are
+    // sorted together
+    let files = ["A.rs", "a10.txt", "b.txt", "c"];
+    let mut expected = [vec!["big/", "small/"], files.to_vec()].concat();
+    let koil = open_sorted(&root, SortBy::Items, false);
+    assert_eq!(expected, names(&koil));
+    let big = koil.metadata(id(&koil, "big")).unwrap();
+    assert_eq!(Some(2), big.entries);
+    let koil = open_mixed(&root, SortBy::Items, false);
+    assert_eq!(expected, names(&koil));
+    // those a frontend counted go before the others, whatever they have themselves
+    let counted = |dir: &Path| dir.ends_with("small").then_some(0);
+    expected.swap(0, 1);
+    for koil in [&koil, &open_sorted(&root, SortBy::Items, false)] {
+        assert_eq!(expected, names_of(koil.listing_with(counted)));
+    }
+    // the other way round, the dirs stay first unless they are sorted together
+    expected.reverse();
+    let koil = open_mixed(&root, SortBy::Items, true);
+    assert_eq!(expected, names_of(koil.listing_with(counted)));
+    let koil = open_sorted(&root, SortBy::Items, true);
+    assert_eq!(vec!["small/", "big/", "c"], names(&koil)[..3]);
+}
+
+/// Only a dir is asked for how many items it has
+#[test]
+fn test_files_have_no_items() {
+    let (_tmp, root) = setup();
+    let koil = open_mixed(&root, SortBy::Items, false);
+    let listing = koil.listing_with(|dir| {
+        assert!(dir.is_dir(), "{dir:?}");
+        Some(1)
+    });
+    assert_eq!(["big/", "small/", "A.rs"], names_of(listing)[..3]);
+}
+
+#[test]
 fn test_sort_by_modified() {
     let (_tmp, root) = setup();
     let files = |reverse| -> Vec<String> {
@@ -356,6 +395,7 @@ fn test_compare_is_listing_order() {
         SortBy::Extension,
         SortBy::Size,
         SortBy::Disk,
+        SortBy::Items,
         SortBy::Modified,
         SortBy::Created,
         SortBy::Accessed,

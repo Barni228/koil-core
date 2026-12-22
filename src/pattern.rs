@@ -1370,8 +1370,8 @@ impl Koil {
 
 /// The paths of `items`, with what is at each (see [`Walked`]), read on as many threads as
 /// there are cores (but on the web), as it reads the disk again (and a dir's entries, when
-/// sorting by size): the walk reads a dir's entries on one thread, where a dir of 260,000 files
-/// took seconds; until it is `stopped`, and then some are left out
+/// sorting by what is in it): the walk reads a dir's entries on one thread, where a dir of
+/// 260,000 files took seconds; until it is `stopped`, and then some are left out
 /// The listing is sorted by `by`, and shown with `settings`
 fn seen_at(
     items: Vec<DirEntry>,
