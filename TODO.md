@@ -23,7 +23,7 @@
 - [x] Optionally respect `.gitignore` (`gitignore=true` in the CLI header), so `**/*.rs` skips `target/`
 - [x] Allow entering a glob pattern, to see every file with matching path (`**/*.rs`)
 - [x] Allow showing hidden paths (including `../`), with `hidden=true` in the CLI header
-- [x] Separate cli and library code into 2 different projects (`koil-cli`)
+- [x] Separate cli and library code into 2 different projects
 - [x] Create `koil undo`, which undoes the last apply (deletes go to the trash)
 - [x] Generate random looking IDs with `sqids`
 - [x] Allow nested paths in the listing (`dir/A`)
