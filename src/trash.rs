@@ -156,15 +156,25 @@ mod platform {
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid path");
         let url = NSURL::from_file_path(path).ok_or_else(invalid)?;
-        let mut in_trash = None;
-        NSFileManager::defaultManager()
-            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut in_trash))
-            .map_err(|err| io::Error::other(err.localizedDescription().to_string()))?;
-        let in_trash = in_trash
-            .and_then(|url| url.to_file_path())
-            .ok_or_else(|| io::Error::other("The trash didn't say where it put the item"))?;
+        // macOS now and then can't find the trash for a moment while something else is trashed
+        // too (`dirNFErr`), and it works right after: once more, if nothing was moved
+        let in_trash = trash_url(&url).or_else(|err| match on_disk(path) {
+            true => trash_url(&url),
+            false => Err(err),
+        })?;
         let stamp = FileKey::at(&in_trash);
         Ok((in_trash, stamp))
+    }
+
+    /// Moves what is at `url` to the trash, and gives its path there
+    fn trash_url(url: &NSURL) -> io::Result<PathBuf> {
+        let mut in_trash = None;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(url, Some(&mut in_trash))
+            .map_err(|err| io::Error::other(err.localizedDescription().to_string()))?;
+        in_trash
+            .and_then(|url| url.to_file_path())
+            .ok_or_else(|| io::Error::other("The trash didn't say where it put the item"))
     }
 
     pub fn restore(trashed: &Trashed) -> io::Result<()> {
