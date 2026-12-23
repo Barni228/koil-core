@@ -1,5 +1,6 @@
 use crate::Action;
 use crate::names::MAX_NAME_BYTES;
+use crate::spelling::Spelling;
 use pathfinding::prelude::*;
 use std::{
     cmp::Ord,
@@ -201,25 +202,27 @@ pub fn order(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<Acti
 /// Only what each needs directly, so in a chain of renames, the first needs only the second
 /// `is_dir` says whether a path that an action renames is a dir (see [`order`])
 pub fn needs(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<usize>> {
-    let files = removed_files(actions, is_dir);
+    let spelling = Spelling::default();
+    let key = |path: &Path| spelling.key(path).into_owned();
+    let files = removed_files(actions, is_dir, &spelling);
     // at most one action removes or creates a path, as an ID has one path, and update rejects
     // two entries with one name
-    let removed: HashMap<&Path, usize> = (actions.iter().enumerate())
-        .filter_map(|(i, a)| Some((a.removes()?, i)))
+    let removed: HashMap<PathBuf, usize> = (actions.iter().enumerate())
+        .filter_map(|(i, a)| Some((key(a.removes()?), i)))
         .collect();
     // if a created path is also removed, paths inside it refer to the old one, unless it is a
     // file, which has nothing inside
-    let created: HashMap<&Path, usize> = (actions.iter().enumerate())
-        .filter_map(|(i, a)| Some((a.creates()?, i)))
+    let created: HashMap<PathBuf, usize> = (actions.iter().enumerate())
+        .filter_map(|(i, a)| Some((key(a.creates()?), i)))
         .filter(|(path, _)| !removed.contains_key(path) || files.contains(path))
         .collect();
     (actions.iter().enumerate())
         .map(|(i, action)| {
-            let Some(path) = action.creates() else {
+            let Some(path) = action.creates().map(key) else {
                 return Vec::new();
             };
             let in_dirs = path.ancestors().skip(1).filter_map(|dir| created.get(dir));
-            let mut needs: Vec<usize> = (removed.get(path).into_iter().chain(in_dirs))
+            let mut needs: Vec<usize> = (removed.get(&path).into_iter().chain(in_dirs))
                 .copied()
                 .filter(|&j| j != i)
                 .collect();
@@ -254,70 +257,76 @@ fn temp_path(from: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
 
 /// What actions should happen after each one, found by their paths rather than by comparing
 /// every two actions (which took 14 s to order 10,000 deletes)
+/// Every path is looked up by its [`Spelling::key`], as `B` renamed to `c` makes room for `a`
+/// renamed to `b` where case is ignored
 struct Successors<'a> {
     actions: &'a [Action],
+    spelling: Spelling,
     /// The indexes of the actions that remove each path, in order, so the paths inside a dir
     /// come right after it
-    removes: BTreeMap<&'a Path, Vec<usize>>,
+    removes: BTreeMap<PathBuf, Vec<usize>>,
     /// The indexes of the actions that create each path, in order, like `removes`
-    creates: BTreeMap<&'a Path, Vec<usize>>,
+    creates: BTreeMap<PathBuf, Vec<usize>>,
     /// The paths of `removes` that are files, see [`removed_files`]
-    files: HashSet<&'a Path>,
+    files: HashSet<PathBuf>,
 }
 
 impl<'a> Successors<'a> {
     fn new(actions: &'a [Action], is_dir: impl Fn(&Path) -> bool) -> Self {
-        let mut removes: BTreeMap<&Path, Vec<usize>> = BTreeMap::new();
-        let mut creates: BTreeMap<&Path, Vec<usize>> = BTreeMap::new();
+        let spelling = Spelling::default();
+        let mut removes: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        let mut creates: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        let key = |path: &Path| spelling.key(path).into_owned();
         for (i, action) in actions.iter().enumerate() {
             if let Some(path) = action.removes() {
-                removes.entry(path).or_default().push(i);
+                removes.entry(key(path)).or_default().push(i);
             }
             if let Some(path) = action.creates() {
-                creates.entry(path).or_default().push(i);
+                creates.entry(key(path)).or_default().push(i);
             }
         }
         Successors {
             actions,
+            files: removed_files(actions, is_dir, &spelling),
+            spelling,
             removes,
             creates,
-            files: removed_files(actions, is_dir),
         }
     }
 
     /// The actions that should happen AFTER `action`, in the order of the actions
     fn of(&self, action: &Action) -> Vec<Action> {
         let mut after: Vec<usize> = Vec::new();
+        let [removed, created, depend] = [action.removes(), action.creates(), action.depends_on()]
+            .map(|path| path.map(|path| self.spelling.key(path)));
         // what I put inside a file that `other` removes goes in the new dir made there
         let in_new = |dir: &Path| {
             self.files.contains(dir)
-                && action
-                    .creates()
-                    .is_some_and(|c| c != dir && c.starts_with(dir))
+                && (created.as_deref()).is_some_and(|c| c != dir && c.starts_with(dir))
         };
         // If I depend on something, and `other` removes that (or a dir it is in), I go first: what
         // I move or copy is the file itself, but the dir something new goes in may be a new one
         let is_new = matches!(action, Action::CreateFile(_) | Action::CreateDir(_));
-        if let Some(depend) = action.depends_on() {
+        if let Some(depend) = &depend {
             for dir in (depend.ancestors()).filter(|dir| !(is_new && in_new(dir))) {
                 after.extend(self.removes.get(dir).into_iter().flatten());
             }
         }
         // If I put something inside a dir that `other` removes, I go first: it is inside the old
         // dir, which takes it along (as a new file's parent, which it depends on, does above)
-        if let Some(created) = action.creates() {
+        if let Some(created) = &created {
             for dir in created.ancestors().skip(1).filter(|dir| !in_new(dir)) {
                 after.extend(self.removes.get(dir).into_iter().flatten());
             }
         }
         // If I remove something and `other` creates it, I should remove it first
-        if let Some(removed) = action.removes() {
-            after.extend(self.creates.get(removed).into_iter().flatten());
+        if let Some(removed) = &removed {
+            after.extend(self.creates.get(removed.as_ref()).into_iter().flatten());
         }
         // If I create something new and `other` creates something inside it, I go first
         // (if `created` is also removed, paths inside it refer to the old one, unless it is a
         // file, which has nothing inside)
-        if let Some(created) = action.creates()
+        if let Some(created) = created.as_deref()
             && (!self.removes.contains_key(created) || self.files.contains(created))
         {
             after.extend(inside(&self.creates, created));
@@ -326,7 +335,9 @@ impl<'a> Successors<'a> {
         // source as it is on disk, which is what a frontend can make it from before the rest
         // is applied (see `Koil::create_now`), not as the changes leave it, which depends on
         // what the user did first
-        if let Action::Copy(source, _) = action {
+        if let Action::Copy(..) = action
+            && let Some(source) = depend.as_deref()
+        {
             after.extend(inside(&self.removes, source));
             after.extend(inside(&self.creates, source));
         }
@@ -340,21 +351,26 @@ impl<'a> Successors<'a> {
 }
 
 /// The paths that `actions` remove that are files, by the action that deletes one, and by
-/// `is_dir` for one that is renamed
-fn removed_files(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> HashSet<&Path> {
+/// `is_dir` for one that is renamed, by their keys
+fn removed_files(
+    actions: &[Action],
+    is_dir: impl Fn(&Path) -> bool,
+    spelling: &Spelling,
+) -> HashSet<PathBuf> {
     (actions.iter())
         .filter_map(|action| match action {
             Action::DeleteFile(path) => Some(path.as_path()),
             Action::Rename(path, _) if !is_dir(path) => Some(path.as_path()),
             _ => None,
         })
+        .map(|path| spelling.key(path).into_owned())
         .collect()
 }
 
 /// The indexes of the actions in `paths` (`Successors::removes` or `creates`) at a path inside
 /// `dir`, not `dir` itself
 fn inside<'a>(
-    paths: &'a BTreeMap<&Path, Vec<usize>>,
+    paths: &'a BTreeMap<PathBuf, Vec<usize>>,
     dir: &'a Path,
 ) -> impl Iterator<Item = usize> + 'a {
     let after_it = (Bound::Excluded(dir), Bound::Unbounded);

@@ -1,3 +1,4 @@
+use crate::spelling::Spelling;
 use crate::trash::{self, Contents, Trashed};
 use crate::{Action, on_disk, rebase, shown};
 use serde::{Deserialize, Serialize};
@@ -325,8 +326,21 @@ struct Simulated {
     done: Vec<Done>,
     /// The indexes in `done` of what was done at each path, in order, so the ones that say
     /// something about a path (done at it, or at a dir it is in) are found without going
-    /// through all of them, as an apply can have thousands
+    /// through all of them, as an apply can have thousands. By their [`Spelling::key`], as `A`
+    /// undone where `a` is made room for it, where case is ignored
     at: HashMap<PathBuf, Vec<usize>>,
+    spelling: Spelling,
+}
+
+/// What would be at a path, see [`Simulated::find`]
+enum Found {
+    Nothing,
+    /// What is at this path on disk now
+    Now(PathBuf),
+    /// What comes back from the trash there
+    Restored,
+    /// It is in a dir that comes back from the trash, and can not be told
+    Unknown,
 }
 
 enum Done {
@@ -339,31 +353,39 @@ enum Done {
 }
 
 impl Simulated {
-    /// Whether something would be at `path`, `None` if that can not be told (inside a dir that
-    /// comes back from the trash)
-    fn exists(&self, path: &Path) -> Option<bool> {
+    /// What would be at `path`
+    fn find(&self, path: &Path) -> Found {
         let mut path = path.to_path_buf();
         // the newest step that says anything about it decides, a move sends it back to where
         // it was before, where the steps before that one decide
         let mut before = self.done.len();
         while let Some(newest) = self.newest(&path, before) {
             match &self.done[newest] {
-                Done::Gone => return Some(false),
-                Done::Moved(from, to) => match rebase(&path, to, from) {
+                Done::Gone => return Found::Nothing,
+                Done::Moved(from, to) => match self.spelling.rebase(&path, to, from) {
                     Some(back) => path = back,
-                    None => return Some(false),
+                    None => return Found::Nothing,
                 },
-                Done::Restored(p) => return (path == *p).then_some(true),
+                Done::Restored(p) if self.spelling.same(&path, p) => return Found::Restored,
+                Done::Restored(_) => return Found::Unknown,
             }
             before = newest;
         }
-        Some(on_disk(&path))
+        match on_disk(&path) {
+            true => Found::Now(path),
+            false => Found::Nothing,
+        }
+    }
+
+    /// Whether something would be at `path`, as far as that can be told
+    fn exists(&self, path: &Path) -> bool {
+        matches!(self.find(path), Found::Now(_) | Found::Restored)
     }
 
     /// The last step before the one at `before` in `done` that did something at `path`, or at
     /// a dir it is in
     fn newest(&self, path: &Path, before: usize) -> Option<usize> {
-        (path.ancestors())
+        (self.spelling.key(path).ancestors())
             .filter_map(|p| {
                 let done = self.at.get(p)?;
                 let earlier = done.partition_point(|&i| i < before);
@@ -374,8 +396,8 @@ impl Simulated {
 
     /// Something is (or may be) at `path`
     fn there(&self, path: &Path) -> Result<(), Blocked> {
-        match self.exists(path) {
-            Some(false) => Err(Blocked::Missing(path.to_path_buf())),
+        match self.find(path) {
+            Found::Nothing => Err(Blocked::Missing(path.to_path_buf())),
             _ => Ok(()),
         }
     }
@@ -402,7 +424,7 @@ impl Simulated {
                 if !trash.has(t) {
                     return Err(Blocked::NotInTrash(t.original.clone()));
                 }
-                if self.exists(&t.original) == Some(true) {
+                if self.exists(&t.original) {
                     return Err(Blocked::Taken(t.original.clone()));
                 }
                 if !trash::RESTORE_MAKES_PARENTS {
@@ -412,8 +434,12 @@ impl Simulated {
             Undo::Rename(s, d) => {
                 self.there(s)?;
                 // as in `Action::run`, on case insensitive filesystems `A -> a` sees `a` as taken,
-                // but it is `A` itself
-                if self.exists(d) == Some(true) && !same_file(s, d).unwrap_or(false) {
+                // but it is `A` itself, also where the dir they are in is somewhere else now
+                let itself = || match (self.find(s), self.find(d)) {
+                    (Found::Now(s), Found::Now(d)) => same_entry(&s, &d).unwrap_or(false),
+                    _ => self.spelling.same(s, d),
+                };
+                if self.exists(d) && !itself() {
                     return Err(Blocked::Taken(d.clone()));
                 }
                 self.in_dir(d)?;
@@ -431,7 +457,8 @@ impl Simulated {
             Undo::Rename(s, d) => Done::Moved(s.clone(), d.clone()),
         };
         for path in step.paths() {
-            (self.at.entry(path.to_path_buf()).or_default()).push(self.done.len());
+            let key = self.spelling.key(path).into_owned();
+            self.at.entry(key).or_default().push(self.done.len());
         }
         self.done.push(done);
     }

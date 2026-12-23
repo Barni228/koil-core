@@ -347,6 +347,7 @@ dependencies = [
  "filetime",
  "globset",
  "ignore",
+ "libc",
  "objc2-foundation",
  "pathfinding",
  "regex-automata",

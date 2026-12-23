@@ -5,6 +5,7 @@ use crate::diff::{Diff, Outcome};
 use crate::drives::{drive_name, is_drive_root, is_drives};
 use crate::error::io_error;
 use crate::pattern::{View, Walked};
+use crate::spelling::Spelling;
 use crate::sync::{FileKey, Seen};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -28,6 +29,7 @@ mod planner;
 mod preview;
 mod serde_path;
 mod sort;
+mod spelling;
 mod sync;
 pub mod trash;
 
@@ -1485,28 +1487,31 @@ impl Koil {
     /// without (see [`UndoableStep::needs`]), sorted
     fn step_needs(&self) -> Vec<Vec<Vec<(usize, usize)>>> {
         // the steps that ran so far with each path, and with a path at or inside each
-        let mut exact: HashMap<&Path, Vec<(usize, usize)>> = HashMap::new();
-        let mut around: HashMap<&Path, Vec<(usize, usize)>> = HashMap::new();
+        // (by their keys, as a step at `A` can be about what one at `a` changed)
+        let spelling = Spelling::default();
+        let mut exact: HashMap<PathBuf, Vec<(usize, usize)>> = HashMap::new();
+        let mut around: HashMap<PathBuf, Vec<(usize, usize)>> = HashMap::new();
         let mut needs: Vec<Vec<Vec<(usize, usize)>>> = (self.undo.iter())
             .map(|applied| vec![Vec::new(); applied.steps.len()])
             .collect();
         // in the order they would run, so each finds only the ones before it
         for (i, applied) in self.undo.iter().enumerate().rev() {
             for (k, step) in applied.steps.iter().enumerate() {
-                let paths = step.paths();
+                let paths = step.paths().into_iter();
+                let paths: Vec<_> = paths.map(|path| spelling.key(path)).collect();
                 let mut touched: BTreeSet<(usize, usize)> = BTreeSet::new();
                 for path in &paths {
                     // a path of the other is this one or inside it, or a dir this one is in
-                    touched.extend(around.get(path).into_iter().flatten());
+                    touched.extend(around.get(path.as_ref()).into_iter().flatten());
                     let dirs = path.ancestors().skip(1);
                     touched.extend(dirs.filter_map(|dir| exact.get(dir)).flatten());
                 }
                 needs[i][k] = touched.into_iter().collect();
                 for path in paths {
-                    exact.entry(path).or_default().push((i, k));
                     for dir in path.ancestors() {
-                        around.entry(dir).or_default().push((i, k));
+                        around.entry(dir.to_path_buf()).or_default().push((i, k));
                     }
+                    exact.entry(path.into_owned()).or_default().push((i, k));
                 }
             }
         }
@@ -1769,8 +1774,10 @@ impl Koil {
         let mut errors = Vec::new();
         let mut error = |entry, kind| errors.push(EntryError { entry, kind });
 
-        // each written path, and the entry that has it first
-        let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+        let spelling = Spelling::default();
+        // each written path, by its key (names that only differ in case can be one): the entry
+        // that has it first, and whether that is where it was
+        let mut seen: HashMap<PathBuf, (usize, bool, PathBuf)> = HashMap::new();
         // index of each ID, and every (entry, path) it is written as
         let mut with_id: BTreeMap<usize, Vec<(usize, PathBuf)>> = BTreeMap::new();
         // (entry, path, is_dir) of every new entry
@@ -1806,12 +1813,22 @@ impl Koil {
                 error(i, EntryErrorKind::InvalidName(entry.name.clone()));
                 continue;
             };
-            if let Some(&first) = seen.get(&path) {
-                let path = with_slashes(&path);
-                error(i, EntryErrorKind::Duplicate { path, first });
-                continue;
+            let full = self.current_dir.join(&path);
+            let stays = index.is_some_and(|index| self.ids[index] == full);
+            let key = spelling.key(&full).into_owned();
+            match seen.get(&key) {
+                // one that is there, where it was, is not written there: the other one is told
+                // that it is taken (if both are, they are two for the disk)
+                Some((_, there, other)) if (stays || *there) && *other != path => {}
+                Some(&(first, ..)) => {
+                    let path = with_slashes(&path);
+                    error(i, EntryErrorKind::Duplicate { path, first });
+                    continue;
+                }
+                None => {
+                    seen.insert(key, (i, stays, path.clone()));
+                }
             }
-            seen.insert(path.clone(), i);
             match index {
                 Some(index) => with_id.entry(index).or_default().push((i, path)),
                 None => without_id.push((i, path, entry.is_dir)),
@@ -1840,9 +1857,10 @@ impl Koil {
         let elsewhere: HashMap<PathBuf, Option<usize>> = (self.diff.with_id.iter())
             .flat_map(|(&index, (before, afters))| {
                 let created = afters.iter().filter(move |p| *p != before);
-                created.map(move |p| (p.clone(), Some(index)))
+                created.map(move |p| (p, Some(index)))
             })
-            .chain(self.diff.without_id.keys().map(|p| (p.clone(), None)))
+            .chain(self.diff.without_id.keys().map(|p| (p, None)))
+            .map(|(p, index)| (spelling.key(p).into_owned(), index))
             .collect();
         // the dirs it is in, which must be dirs
         let mut around_elsewhere: HashSet<&Path> = HashSet::new();
@@ -1854,6 +1872,33 @@ impl Koil {
                 }
             }
         }
+
+        // the paths that the changes make, and the dirs they are in, by their keys
+        let mut made: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let make = |made: &mut HashMap<PathBuf, PathBuf>, path: &Path| {
+            for path in path.ancestors() {
+                let key = spelling.key(path);
+                if path == self.current_dir || made.contains_key(key.as_ref()) {
+                    break;
+                }
+                made.insert(key.into_owned(), path.to_path_buf());
+            }
+        };
+        let afters = self.diff.with_id.values().flat_map(|(_, afters)| afters);
+        for path in self.diff.without_id.keys().chain(afters) {
+            make(&mut made, path);
+        }
+        // where an entry is written: in a dir that is `dir` on disk, or for another entry, it is
+        // not in `DIR`, or what goes with `dir` would not take it along
+        let mut full = |name: &Path, index: Option<usize>| {
+            let path = self.current_dir.join(name);
+            if index.is_some_and(|index| self.ids[index] == path) {
+                return path;
+            }
+            let path = spelling.in_dirs_as_written(&path, &self.current_dir, &made);
+            make(&mut made, &path);
+            path
+        };
 
         // if something existed before, but does not exist now, tell the diff that it used to exist
         for &index in &self.current_listing {
@@ -1867,7 +1912,7 @@ impl Koil {
 
         // Creates
         for (i, path, is_dir) in without_id {
-            let path = self.current_dir.join(path);
+            let path = full(&path, None);
             self.diff.without_id.insert(path.clone(), is_dir);
             written.push((i, path, None));
         }
@@ -1899,7 +1944,7 @@ impl Koil {
 
             // Add what we see to `diff`
             for (i, path) in names {
-                let path = self.current_dir.join(path);
+                let path = full(&path, Some(index));
                 self.diff.push_after(index, path.clone());
                 written.push((i, path, Some(index)));
             }
@@ -1911,22 +1956,28 @@ impl Koil {
         let mut warnings = Vec::new();
         for (i, path, index) in written {
             let mut error = |kind| errors.push(EntryError { entry: i, kind });
+            // as it is written, which may be in another case than the dir it is in
+            let name = || {
+                relative_path(&entries[i].name)
+                    .map_or_else(PathBuf::new, |name| with_slashes(&name))
+            };
             // `dir/A` also means create `dir/`, if it does not exist yet, so it can not be a file
             if let Err(parent) = self.check_parents(&path, &outcome) {
                 error(EntryErrorKind::NotADirectory(parent));
             }
             // something else is written there, which applying would create and then fail to
             // put this at (writing the same new entry again is the same create)
-            let written_elsewhere = elsewhere.get(&path).is_some_and(|&by| by != index);
+            let key = spelling.key(&path);
+            let written_elsewhere = elsewhere.get(key.as_ref()).is_some_and(|&by| by != index);
             if written_elsewhere {
-                error(EntryErrorKind::AlreadyExists(self.name(&path)));
+                error(EntryErrorKind::AlreadyExists(name()));
             }
             // the name did not change
             if index.is_some_and(|index| self.ids[index] == path) {
                 continue;
             }
             if !written_elsewhere && self.taken(&path, index, &outcome) {
-                error(EntryErrorKind::AlreadyExists(self.name(&path)));
+                error(EntryErrorKind::AlreadyExists(name()));
             }
             // a file that is not on disk yet, which something written elsewhere is inside (if it
             // is on disk, that is inside what is there now)
@@ -1934,8 +1985,8 @@ impl Koil {
                 Some(index) => self.ids[index].is_dir(),
                 None => self.diff.without_id.get(&path) == Some(&true),
             };
-            if !is_dir && around_elsewhere.contains(path.as_path()) && !on_disk(&path) {
-                error(EntryErrorKind::NotADirectory(self.name(&path)));
+            if !is_dir && around_elsewhere.contains(key.as_ref()) && !on_disk(&path) {
+                error(EntryErrorKind::NotADirectory(name()));
             }
             if let Some(dir) = outcome.deleted_around(&path) {
                 let dir = self.relative(dir).unwrap_or_else(|| with_slashes(dir));
@@ -1950,7 +2001,7 @@ impl Koil {
                         && (outcome.carried(&path).iter()).any(|p| inside(before, p))
             });
             if into_itself {
-                error(EntryErrorKind::IntoItself(self.name(&path)));
+                error(EntryErrorKind::IntoItself(name()));
             }
             for problem in self.new_names(&path).flat_map(names::check) {
                 match problem {

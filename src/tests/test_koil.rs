@@ -982,6 +982,133 @@ fn test_case_taken_by_one_that_is_copied() {
 }
 
 #[test]
+fn test_names_that_are_one_on_disk() {
+    let (_temp, mut koil) = koil_with(&["a", "dir/", "dir/x"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    let duplicate = |path: &str, first| EntryErrorKind::Duplicate {
+        path: path.into(),
+        first,
+    };
+    // written twice, in one listing
+    let mut entries = koil.listing();
+    entries.extend([without_id("New"), without_id("new")]);
+    let written_twice = vec![(3, duplicate("new", 2))];
+    assert_eq!(
+        written_twice,
+        errors(koil.update(&entries).map(|_| koil.clone()))
+    );
+    // on macOS, also with an accent written in another way (`é`, and `e` with the accent)
+    if cfg!(target_os = "macos") {
+        let mut entries = koil.listing();
+        entries.extend([without_id("caf\u{e9}"), without_id("cafe\u{301}")]);
+        let written_twice = vec![(3, duplicate("cafe\u{301}", 2))];
+        assert_eq!(
+            written_twice,
+            errors(koil.update(&entries).map(|_| koil.clone()))
+        );
+    }
+    // or in another
+    let mut entries = koil.listing();
+    entries.push(without_id("dir/New"));
+    koil.update(&entries).unwrap();
+    koil.open("dir").unwrap();
+    let mut entries = koil.listing();
+    entries.push(without_id("other"));
+    entries[1].name = "NEW".into();
+    koil.update(&entries).unwrap();
+    assert_eq!(vec!["x", "NEW", "other"], names(&koil));
+}
+
+#[test]
+fn test_dir_written_in_another_case() {
+    // what goes in `DIR` goes in `dir`, and with it where that is renamed to
+    let (temp, mut koil) = koil_with(&["a", "dir/", "dir/x"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    let entries = [
+        with_id(id(&koil, "a"), "DIR/a"),
+        with_id(id(&koil, "dir"), "other/"),
+        without_id("Made/one"),
+        without_id("made/two"),
+    ];
+    koil.update(&entries).unwrap();
+    assert_eq!(
+        vec![
+            "move a -> dir/a",
+            "create Made/",
+            "move dir -> other",
+            "create Made/one",
+            "create Made/two"
+        ],
+        changes(&koil)
+    );
+    koil.apply().unwrap();
+    assert!(temp.path().join("other/a").exists());
+    assert!(!koil.has_changes());
+}
+
+#[test]
+fn test_case_of_what_makes_room() {
+    // `b` goes away before `a` is renamed to `B`, and they can be swapped
+    let (temp, mut koil) = koil_with(&["a", "b"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    let read = |name: &str| fs::read_to_string(temp.path().join(name)).unwrap();
+    let (a, b) = (id(&koil, "a"), id(&koil, "b"));
+    koil.update(&[with_id(a, "B"), with_id(b, "c")]).unwrap();
+    assert_eq!(vec!["move b -> c", "move a -> B"], changes(&koil));
+    assert_eq!(vec![0], koil.changes()[1].needs);
+    koil.apply().unwrap();
+    assert_eq!(("a", "b"), (read("B").as_str(), read("c").as_str()));
+    koil.undo().unwrap();
+    let (a, b) = (id(&koil, "a"), id(&koil, "b"));
+    koil.update(&[with_id(a, "B"), with_id(b, "A")]).unwrap();
+    koil.apply().unwrap();
+    assert_eq!(vec!["A", "B"], names(&koil));
+    assert_eq!(("a", "b"), (read("B").as_str(), read("A").as_str()));
+    koil.undo().unwrap();
+    assert_eq!(vec!["a", "b"], names(&koil));
+}
+
+#[test]
+fn test_undo_a_changed_case() {
+    let (_temp, mut koil) = koil_with(&["src/", "src/readme"]);
+    // a file's case, and the dir it is in, which has moved when that is checked
+    koil.open("src").unwrap();
+    koil.update(&[with_id(id(&koil, "readme"), "README")])
+        .unwrap();
+    koil.open("..").unwrap();
+    koil.update(&[with_id(id(&koil, "src"), "lib/")]).unwrap();
+    koil.apply().unwrap();
+    assert_eq!(None, koil.undoable().unwrap()[0].blocked);
+    koil.undo().unwrap();
+    koil.open("src").unwrap();
+    assert_eq!(vec!["readme"], names(&koil));
+    if !koil.current_dir().join("README").exists() {
+        return;
+    }
+    // renamed, then something new at its name in another case, which has to be undone first
+    koil.update(&[with_id(id(&koil, "readme"), "other")])
+        .unwrap();
+    koil.apply().unwrap();
+    koil.update(&[keep(&koil, "other"), without_id("ReadMe")])
+        .unwrap();
+    koil.apply().unwrap();
+    let undoable = koil.undoable().unwrap();
+    assert_eq!(
+        (vec![1], None),
+        (undoable[0].needs.clone(), undoable[0].blocked.clone())
+    );
+    let history = koil.history().to_vec();
+    koil.undo_only(&history, &[]).unwrap();
+    assert_eq!(vec!["readme"], names(&koil));
+}
+
+#[test]
 fn test_same_rename_after_each_update() {
     // the listing sorts what is written, but what the entry is renamed to stays the same
     let (_temp, mut koil) = koil_with(&["a/", "b"]);
