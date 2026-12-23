@@ -205,6 +205,96 @@ fn test_undo_move_into_renamed_dir() {
 }
 
 #[test]
+fn test_undo_file_into_a_new_dir_at_its_path() {
+    // `a` moved into a new dir `a`
+    let mut rest = vec![("dir", None), ("dir/sub", None)];
+    rest.extend([("dir/sub/y", Some("y")), ("dir/x", Some("x"))]);
+    let after = [("a", None), ("a/old", Some("a")), ("b", Some("b"))];
+    check_undo(
+        |koil| {
+            vec![
+                with_id(id(koil, "a"), "a/old"),
+                keep(koil, "b"),
+                keep(koil, "dir/"),
+            ]
+        },
+        &[after.as_slice(), &rest].concat(),
+    );
+    // and copied there, moved elsewhere: it was a copy of the new dir, not of the file
+    let after = [
+        ("a", None),
+        ("a/in", None),
+        ("a/in/old", Some("a")),
+        ("b", Some("b")),
+        ("c", Some("a")),
+    ];
+    check_undo(
+        |koil| {
+            vec![
+                with_id(id(koil, "a"), "a/in/old"),
+                with_id(id(koil, "a"), "c"),
+                keep(koil, "b"),
+                keep(koil, "dir/"),
+            ]
+        },
+        &[after.as_slice(), &rest].concat(),
+    );
+}
+
+#[test]
+fn test_undo_swap_with_a_copy() {
+    // `a` and `b` swapped, and `dir` renamed: `b` also copied to `c`, and `dir` into its new name
+    check_undo(
+        |koil| {
+            vec![
+                with_id(id(koil, "a"), "b"),
+                with_id(id(koil, "b"), "a"),
+                with_id(id(koil, "b"), "c"),
+                with_id(id(koil, "dir"), "new/dir"),
+                with_id(id(koil, "dir"), "new/"),
+            ]
+        },
+        &[
+            ("a", Some("b")),
+            ("b", Some("a")),
+            ("c", Some("b")),
+            ("new", None),
+            ("new/dir", None),
+            ("new/dir/sub", None),
+            ("new/dir/sub/y", Some("y")),
+            ("new/dir/x", Some("x")),
+            ("new/sub", None),
+            ("new/sub/y", Some("y")),
+            ("new/x", Some("x")),
+        ],
+    );
+}
+
+#[test]
+fn test_create_now_dirs_copied_into_each_other() {
+    let temp = test_temp_dir();
+    fs::create_dir(temp.path().join("e")).unwrap();
+    let before = snapshot(temp.path());
+    let mut koil = temp_koil(&temp);
+    let mut entries = koil.listing();
+    entries.extend([
+        with_id(id(&koil, "dir"), "e/dir"),
+        with_id(id(&koil, "e"), "dir/e"),
+    ]);
+    koil.update(&entries).unwrap();
+    let copies = ["dir/e", "e/dir"].map(|p| koil.current_dir().join(p));
+    koil.create_now(&copies).unwrap();
+    let mut after = before.clone();
+    after.extend(tree(&[("dir/e", None), ("e/dir", None)]));
+    after.extend(tree(&[("e/dir/sub", None), ("e/dir/sub/y", Some("y"))]));
+    after.extend(tree(&[("e/dir/x", Some("x"))]));
+    assert_eq!(after, snapshot(temp.path()));
+    assert!(actions_left(&koil).is_empty());
+    koil.undo().unwrap();
+    assert_eq!(before, snapshot(temp.path()));
+}
+
+#[test]
 fn test_undo_new_dir_where_a_file_was() {
     // `a` is moved away, and a dir is made where it was for `a/new`
     check_undo(

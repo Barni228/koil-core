@@ -1,4 +1,5 @@
 use crate::Action;
+use crate::names::MAX_NAME_BYTES;
 use pathfinding::prelude::*;
 use std::{
     cmp::Ord,
@@ -42,7 +43,7 @@ fn plan(
             result.extend(cycle);
             continue;
         }
-        let Some((broken, next_to)) = break_at(&cycle).filter(|_| breaks > 0) else {
+        let Some((broken, next_to)) = break_at(&cycle, is_dir).filter(|_| breaks > 0) else {
             // the changes never make one like this, and running it fails rather than doing
             // something else
             result.extend(cycle);
@@ -78,62 +79,79 @@ fn plan(
 
 /// Where to break `cycle` (a group of [`order`] with more than one action): the index of the
 /// rename or copy to run through a temp path first, and the path to put the temp path next to
-/// One whose source is inside a path another one removes (like moving `a/x` to `a` while `a`
-/// is deleted, or renamed) goes out of that path first, next to its outermost one, so it can
-/// be removed: the deepest such source, so nothing else in the cycle is inside it
-/// Else, a copy of a dir that another action of the cycle changes inside (like moving what is
-/// at the copy's path into the dir copied, which has to go first) is copied to the temp path
-/// first, next to where it goes (or to its source, if the cycle makes the dir it goes in)
-/// Else it is a cycle of renames (like swapping two names), broken at its first
-/// `None` for a cycle that can not be broken this way
-fn break_at(cycle: &[Action]) -> Option<(usize, &Path)> {
-    fn source(action: &Action) -> Option<&Path> {
-        match action {
-            Action::Rename(from, _) | Action::Copy(from, _) => Some(from),
-            _ => None,
-        }
-    }
-    // the outermost path that another action of the cycle removes, with `i`'s source inside
-    let around = |i: usize| {
-        let from = source(&cycle[i])?;
-        (cycle.iter().enumerate())
-            .filter(|&(j, _)| j != i)
-            .filter_map(|(_, other)| other.removes())
-            .filter(|&removed| removed != from && from.starts_with(removed))
-            .min_by_key(|removed| removed.components().count())
+/// (see [`temp_next_to`])
+/// A copy, if it has one, as copying what is on disk can always run first, and what goes
+/// before the copy then only goes before the rename from the temp path: what frees its path
+/// (`B` copied to `A`, renamed to `C`, and `A` renamed to `B`), what makes the dir it goes in
+/// (`A` renamed to `N`, and copied to `N/A`), and what changes inside the dir it copies
+/// Else, one whose source is inside a path another one removes (like moving `a/x` to `a` while
+/// `a` is deleted, or renamed) goes out of that path first, so it can be removed: the deepest
+/// such source, so nothing else in the cycle is inside it
+/// Else, its first rename whose source nothing else in the cycle goes in: a cycle of renames
+/// (like swapping two names), or a file moved into the new dir made at its path
+/// `None` for a cycle that can not be broken this way, which no diff makes
+fn break_at<'a>(cycle: &'a [Action], is_dir: &dyn Fn(&Path) -> bool) -> Option<(usize, &'a Path)> {
+    // of these, the first action (the cycle's order is not)
+    let first = |found: &mut dyn Iterator<Item = usize>| {
+        found.min_by(|&i: &usize, &j: &usize| cycle[i].cmp(&cycle[j]))
     };
-    let depth = |i: usize| source(&cycle[i]).map_or(0, |from| from.components().count());
-    let nested = (0..cycle.len()).filter_map(|i| Some((i, around(i)?)));
-    // the deepest, and of those, the first action (the cycle's order is not)
-    let deepest = nested
-        .max_by(|&(i, _), &(j, _)| (depth(i).cmp(&depth(j))).then_with(|| cycle[j].cmp(&cycle[i])));
-    if deepest.is_some() {
-        return deepest;
+    let mut copies = (0..cycle.len()).filter(|&i| matches!(cycle[i], Action::Copy(..)));
+    if let Some(i) = first(&mut copies) {
+        return Some((i, temp_next_to(cycle, i)));
     }
-    // a copy that something in its source has to go before (see `Successors::of`)
-    let changes_inside = |source: &Path| {
-        let inside = |p: &Path| p != source && p.starts_with(source);
-        (cycle.iter()).any(|a| a.removes().is_some_and(inside) || a.creates().is_some_and(inside))
-    };
-    let copy = (0..cycle.len())
-        .filter(|&i| matches!(&cycle[i], Action::Copy(source, _) if changes_inside(source)))
-        .min_by(|&i, &j| cycle[i].cmp(&cycle[j]));
-    if let Some(i) = copy
-        && let Action::Copy(source, to) = &cycle[i]
-    {
-        let made = |dir: &Path| cycle.iter().any(|a| a.creates() == Some(dir));
-        let next_to = match to.ancestors().skip(1).any(made) {
-            true => source,
-            false => to,
-        };
-        return Some((i, next_to));
-    }
-    let renames = cycle.iter().all(|a| matches!(a, Action::Rename(_, _)));
-    let first = (0..cycle.len()).min_by(|&i, &j| cycle[i].cmp(&cycle[j]))?;
-    match &cycle[first] {
-        Action::Rename(from, _) if renames => Some((first, from)),
+
+    let source = |i: usize| match &cycle[i] {
+        Action::Rename(from, _) => Some(from.as_path()),
         _ => None,
+    };
+    let removes_around = |from: &Path| {
+        (cycle.iter().filter_map(Action::removes))
+            .any(|removed| removed != from && from.starts_with(removed))
+    };
+    let deepest = (0..cycle.len())
+        .filter_map(|i| Some((i, source(i)?)))
+        .filter(|&(_, from)| removes_around(from))
+        .map(|(i, from)| (from.components().count(), i))
+        .max_by(|&(a, i), &(b, j)| a.cmp(&b).then_with(|| cycle[j].cmp(&cycle[i])));
+    if let Some((_, i)) = deepest {
+        return Some((i, temp_next_to(cycle, i)));
     }
+
+    // what goes in a dir that is renamed goes in the old one, before it, not in the temp path
+    let goes_in = |from: &Path| {
+        is_dir(from)
+            && (cycle.iter().filter_map(Action::creates)).any(|p| p != from && p.starts_with(from))
+    };
+    let mut renames = (0..cycle.len()).filter(|&i| source(i).is_some_and(|from| !goes_in(from)));
+    first(&mut renames).map(|i| (i, temp_next_to(cycle, i)))
+}
+
+/// The path to put the temp path of action `i` of `cycle` next to, a rename or a copy: where a
+/// copy goes (what it makes stays in one place), else where its source is, if that dir is there
+/// while the cycle runs, and nothing in the cycle moves, deletes or copies it, which would take
+/// the temp path along (two dirs copied into each other left one in a copy). Else the closest
+/// dir around it that is so
+fn temp_next_to(cycle: &[Action], i: usize) -> &Path {
+    let stays = |path: &Path| {
+        !path.ancestors().skip(1).any(|dir| {
+            (cycle.iter().enumerate()).any(|(j, action)| {
+                action.creates() == Some(dir)
+                    || action.removes() == Some(dir)
+                    || j != i && matches!(action, Action::Copy(source, _) if source == dir)
+            })
+        })
+    };
+    let (Action::Rename(from, to) | Action::Copy(from, to)) = &cycle[i] else {
+        unreachable!("break_at only breaks a rename or a copy");
+    };
+    let first = match &cycle[i] {
+        Action::Copy(..) => to,
+        _ => from,
+    };
+    ([first.as_path(), from].into_iter())
+        .chain(first.ancestors())
+        .find(|path| stays(path))
+        .unwrap_or(from)
 }
 
 /// `actions` in the order they can run, in groups: an action alone, or a cycle (like rename A
@@ -215,14 +233,20 @@ pub fn needs(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<usiz
 /// A free path next to `from`, to temporarily move it out of the way
 /// Tries `.name.koil0`, `.name.koil1`, ... until a path that is not `taken` (on the filesystem,
 /// or by an action that creates or removes it) is found
+/// Without the name (`.koil0`) if that would be longer than a name can be, which two long names
+/// could not be swapped for
 fn temp_path(from: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let dir = from.parent().unwrap_or(Path::new(""));
     // as it is, which may not be Unicode
     let name = from.file_name().unwrap();
     let temp = |i: usize| {
-        let mut temp = OsString::from(".");
-        temp.push(name);
-        temp.push(format!(".koil{i}"));
+        let end = format!(".koil{i}");
+        let mut temp = OsString::new();
+        if 1 + name.len() + end.len() <= MAX_NAME_BYTES {
+            temp.push(".");
+            temp.push(name);
+        }
+        temp.push(end);
         dir.join(temp)
     };
     (0..).map(temp).find(|path| !taken(path)).unwrap()
@@ -271,9 +295,11 @@ impl<'a> Successors<'a> {
                     .creates()
                     .is_some_and(|c| c != dir && c.starts_with(dir))
         };
-        // If I depend on something, and `other` removes that (or a dir it is in), I go first
+        // If I depend on something, and `other` removes that (or a dir it is in), I go first: what
+        // I move or copy is the file itself, but the dir something new goes in may be a new one
+        let is_new = matches!(action, Action::CreateFile(_) | Action::CreateDir(_));
         if let Some(depend) = action.depends_on() {
-            for dir in depend.ancestors().filter(|dir| !in_new(dir)) {
+            for dir in (depend.ancestors()).filter(|dir| !(is_new && in_new(dir))) {
                 after.extend(self.removes.get(dir).into_iter().flatten());
             }
         }

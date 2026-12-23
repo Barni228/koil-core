@@ -13,7 +13,7 @@ pub(crate) enum Problem {
 }
 
 /// Most filesystems do not allow longer names
-const MAX_NAME_BYTES: usize = 255;
+pub(crate) const MAX_NAME_BYTES: usize = 255;
 
 /// Characters that can not be in names on Windows
 const WINDOWS: &[char] = &['<', '>', ':', '"', '\\', '|', '?', '*'];

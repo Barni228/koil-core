@@ -815,6 +815,85 @@ fn test_copy_to_a_path_moved_into_it() {
     );
 }
 
+#[test]
+fn test_cycle_with_a_copy() {
+    // a swap, one of which is copied too: the copy goes first, while its source is there
+    assert_eq!(
+        vec![
+            copy("B", ".A.koil0"),
+            rename("B", "C"),
+            rename("A", "B"),
+            rename(".A.koil0", "A")
+        ],
+        plan_actions(&[rename("A", "B"), copy("B", "A"), rename("B", "C")])
+    );
+    // renamed, and copied into its new name
+    assert_eq!(
+        vec![
+            copy("A", ".A.koil0"),
+            rename("A", "N"),
+            rename(".A.koil0", "N/A")
+        ],
+        plan_actions(&[rename("A", "N"), copy("A", "N/A")])
+    );
+    // also with a new dir between
+    assert_eq!(
+        vec![
+            copy("A", ".A.koil0"),
+            rename("A", "N"),
+            add_dir("N/d"),
+            rename(".A.koil0", "N/d/A")
+        ],
+        plan_actions(&[rename("A", "N"), copy("A", "N/d/A"), add_dir("N/d")])
+    );
+}
+
+#[test]
+fn test_dirs_copied_into_each_other() {
+    // the first copy waits outside of both, or the second one would have it too
+    assert_eq!(
+        vec![
+            copy("A", ".A.koil0"),
+            copy("B", "A/B"),
+            rename(".A.koil0", "B/A")
+        ],
+        plan_actions(&[copy("A", "B/A"), copy("B", "A/B")])
+    );
+}
+
+#[test]
+fn test_file_into_a_new_dir_at_its_path() {
+    let is_dir = |path: &Path| path != Path::new("f");
+    let plan = |actions: &[Action]| planner::plan_actions(actions, |_| false, is_dir);
+    let moved = [add_dir("f"), rename("f", "f/x")];
+    assert_eq!(
+        vec![
+            rename("f", ".f.koil0"),
+            add_dir("f"),
+            rename(".f.koil0", "f/x")
+        ],
+        plan(&moved)
+    );
+    // each needs the other
+    assert_eq!(planner::needs(&moved, is_dir), [vec![1], vec![0]]);
+    // copied there, and moved away: the copy is of the file, not of the new dir
+    assert_eq!(
+        vec![
+            copy("f", ".f.koil0"),
+            rename("f", "g"),
+            add_dir("f"),
+            add_dir("f/d"),
+            rename(".f.koil0", "f/d/x")
+        ],
+        plan(&[
+            add_dir("f"),
+            add_dir("f/d"),
+            copy("f", "f/d/x"),
+            rename("f", "g")
+        ])
+    );
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 // --- path / directory rename ordering ------------------------------------
@@ -1121,6 +1200,21 @@ fn test_temp_is_next_to_renamed_file() {
         ],
         plan_actions(&[rename("dir/A", "dir/B"), rename("dir/B", "dir/A")])
     );
+}
+
+#[test]
+fn test_temp_of_a_long_name() {
+    // as long as a name can be with `.koil0` around it, and one longer
+    for (len, temp) in [
+        (248, format!(".{}.koil0", "a".repeat(248))),
+        (249, ".koil0".into()),
+    ] {
+        let (a, b) = ("a".repeat(len), "b".repeat(len));
+        assert_eq!(
+            vec![rename(&a, &temp), rename(&b, &a), rename(&temp, &b)],
+            plan_actions(&[rename(&a, &b), rename(&b, &a)])
+        );
+    }
 }
 
 #[test]

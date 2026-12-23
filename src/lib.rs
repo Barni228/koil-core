@@ -886,7 +886,9 @@ impl Koil {
     /// can be reverted with [`Koil::undo`], like an apply
     pub fn create_now(&mut self, paths: &[impl AsRef<Path>]) -> Result<Report, KoilError> {
         let actions = self.create_steps(paths)?;
-        self.run_keeping(&actions, &ForGood::only(&[]))
+        // two dirs copied into each other are a cycle
+        let steps = planner::plan_actions(&actions, on_disk, Path::is_dir);
+        self.run_keeping(&steps, &ForGood::only(&[]))
     }
 
     /// What applying copies to `path`, if it does: `path` is written with the ID of a file (or
