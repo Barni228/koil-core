@@ -1,7 +1,8 @@
 use crate::trash::{self, Contents, Trashed};
 use crate::{Action, on_disk, rebase, shown};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, io, thread};
@@ -33,8 +34,13 @@ impl Action {
                 if n.is_dir() {
                     return Ok(None);
                 }
+                // with the dirs it is in that are not there (deleted since they were read)
+                let first = (n.ancestors().take_while(|dir| !on_disk(dir)))
+                    .last()
+                    .unwrap_or(n)
+                    .to_path_buf();
                 fs::create_dir_all(n)?;
-                Undo::Trash(n.clone())
+                Undo::Trash(first)
             }
             Action::DeleteFile(n) | Action::DeleteDir(n) => Undo::Restore(trash::trash(n)?),
             Action::Rename(s, d) => {
@@ -154,6 +160,55 @@ impl Undo {
             Undo::Rename(s, d) => vec![s, d],
         }
     }
+}
+
+/// For each of `steps`, which revert an apply, in the order they run, whether it trashes what
+/// goes to the trash anyway, with the dir it was made in, which the apply made too: it is not
+/// a separate item then
+/// Not by their paths alone: a dir made at a path may not be the one that was there when
+/// something was made in it (`b` renamed to `c`, and a new `b` made), and one that was moved
+/// into a dir the apply made is moved out of it before that is trashed (`a` moved to `new/a`,
+/// and `new/a/x` made), with what was made in it
+pub(crate) fn trashed_with_dir(steps: &[Undo]) -> Vec<bool> {
+    // what the apply put at each path so far, true for what it made and false for what it
+    // moved there, in order, so what is inside a dir comes right after it
+    let mut put: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let take_inside = |put: &mut BTreeMap<PathBuf, bool>, dir: &Path| {
+        let inside: Vec<PathBuf> = (put.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)))
+            .take_while(|(path, _)| path.starts_with(dir))
+            .map(|(path, _)| path.clone())
+            .collect();
+        (inside.into_iter())
+            .map(|path| {
+                let made = put.remove(&path).unwrap();
+                (path, made)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut with_dir = vec![false; steps.len()];
+    // in the order the apply did what they revert
+    for (i, step) in steps.iter().enumerate().rev() {
+        match step {
+            Undo::Trash(path) => {
+                let dir = path.ancestors().skip(1).find_map(|dir| put.get(dir));
+                with_dir[i] = dir == Some(&true);
+                put.insert(path.clone(), true);
+            }
+            Undo::Rename(to, from) => {
+                let moved = take_inside(&mut put, from);
+                put.insert(to.clone(), false);
+                // what the apply made is still that where it moved it (from a temp path)
+                put.extend((moved.into_iter()).map(|(path, made)| {
+                    let path = rebase(&path, from, to).unwrap();
+                    (path, made)
+                }));
+            }
+            Undo::Restore(Trashed { original: path, .. }) | Undo::Lost(path) => {
+                take_inside(&mut put, path);
+            }
+        }
+    }
+    with_dir
 }
 
 /// What may be deleted for good where there is no trash (see [`trash::has_trash`]): what user

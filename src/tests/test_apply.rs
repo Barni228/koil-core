@@ -294,6 +294,91 @@ fn test_create_now_dirs_copied_into_each_other() {
     assert_eq!(before, snapshot(temp.path()));
 }
 
+/// Undoing an apply trashes what it made in a dir, unless that goes with the dir, which the apply
+/// made too: not when the dir at that path is another one than it was made in, or was moved there
+#[test]
+fn test_undo_what_was_made_in_a_dir_that_moves() {
+    let rest = [("a", Some("a")), ("b", Some("b"))];
+    // `dir/sub/y` moves into a new dir in `dir`, `dir` is renamed, and there is a new `dir`
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let mut koil = temp_koil(&temp);
+    koil.open("dir/sub").unwrap();
+    let y = id(&koil, "y");
+    koil.update(&[]).unwrap();
+    koil.open(temp.path().join("dir")).unwrap();
+    let entries = [keep(&koil, "sub/"), keep(&koil, "x"), with_id(y, "new/y")];
+    koil.update(&entries).unwrap();
+    koil.open(temp.path()).unwrap();
+    let entries = [
+        keep(&koil, "a"),
+        keep(&koil, "b"),
+        with_id(id(&koil, "dir"), "old/"),
+        without_id("dir/"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    let after = [
+        rest.as_slice(),
+        &[("dir", None), ("old", None), ("old/new", None)],
+        &[("old/new/y", Some("y")), ("old/sub", None)],
+        &[("old/x", Some("x"))],
+    ]
+    .concat();
+    assert_eq!(tree(&after), snapshot(temp.path()));
+    koil.undo().unwrap();
+    assert_eq!(before, snapshot(temp.path()));
+
+    // `dir` moves into a new dir, with a new file in it
+    check_undo(
+        |koil| {
+            vec![
+                keep(koil, "a"),
+                keep(koil, "b"),
+                with_id(id(koil, "dir"), "new/dir/"),
+                without_id("new/dir/file"),
+                without_id("new/other"),
+            ]
+        },
+        &[
+            rest.as_slice(),
+            &[("new", None), ("new/dir", None)],
+            &[("new/dir/file", Some("")), ("new/other", Some(""))],
+            &[("new/dir/sub", None), ("new/dir/sub/y", Some("y"))],
+            &[("new/dir/x", Some("x"))],
+        ]
+        .concat(),
+    );
+
+    // `dir/x` is renamed, a new file takes its name, and a new dir the one of `dir`, deleted
+    let mut koil = temp_koil(&temp);
+    koil.open("dir").unwrap();
+    let entries = [
+        keep(&koil, "sub/"),
+        with_id(id(&koil, "x"), "z"),
+        without_id("x"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.open(temp.path()).unwrap();
+    let entries = [keep(&koil, "a"), keep(&koil, "b"), without_id("dir/")];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    let after = [rest.as_slice(), &[("dir", None)]].concat();
+    assert_eq!(tree(&after), snapshot(temp.path()));
+    koil.undo().unwrap();
+    assert_eq!(before, snapshot(temp.path()));
+}
+
+/// A dir is made with those it is in, if they were deleted meanwhile, and undone with them
+#[test]
+fn test_undo_new_dir_in_one_that_is_gone() {
+    let temp = test_temp_dir();
+    let new = temp.path().join("gone/too/new");
+    let undo = Action::CreateDir(new.clone()).run().unwrap();
+    assert!(new.is_dir());
+    assert_eq!(Some(Undo::Trash(temp.path().join("gone"))), undo);
+}
+
 #[test]
 fn test_undo_new_dir_where_a_file_was() {
     // `a` is moved away, and a dir is made where it was for `a/new`

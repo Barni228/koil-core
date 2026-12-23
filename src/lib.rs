@@ -1507,19 +1507,9 @@ impl Koil {
     /// Remember `steps` that revert an apply, so [`Koil::undo`] can run them later
     /// `steps` must be in the order they should run, nothing is remembered if it is empty
     fn push_undo(&mut self, mut steps: Vec<Undo>) {
-        // a path inside a trashed dir goes to the trash with it, not as a separate item
-        // (looked for by the dirs it is in, as an apply can make thousands)
-        let trashed: HashSet<PathBuf> = steps
-            .iter()
-            .filter_map(|s| match s {
-                Undo::Trash(p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
-        steps.retain(|s| match s {
-            Undo::Trash(p) => !p.ancestors().skip(1).any(|dir| trashed.contains(dir)),
-            _ => true,
-        });
+        let with_dir = apply::trashed_with_dir(&steps);
+        let mut with_dir = with_dir.into_iter();
+        steps.retain(|_| !with_dir.next().unwrap());
 
         if !steps.is_empty() {
             self.undo.push(Applied {
