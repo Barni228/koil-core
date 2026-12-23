@@ -520,10 +520,11 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
     let renamed = retry(
         || {
             // on case insensitive filesystems `a -> A` sees `A` as taken, but it is `a` itself
-            if on_disk(dst) && !same_entry(src, dst)? {
-                return Err(already_exists(dst));
+            match on_disk(dst) {
+                true if same_entry(src, dst)? => fs::rename(src, dst),
+                true => Err(already_exists(dst)),
+                false => rename_to_free(src, dst),
             }
-            fs::rename(src, dst)
         },
         in_use,
     );
@@ -531,6 +532,49 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => move_across(src, dst),
         result => result,
     }
+}
+
+/// Rename `src` to `dst`, where nothing is: if something came there since that was checked (it
+/// takes a moment, in which another program can make a file), it fails, and what came stays,
+/// where `fs::rename` replaces it for good
+/// Windows, and a filesystem that can not do that (some network ones), have only the check
+pub(crate) fn rename_to_free(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let (from, to) = (c_path(src)?, c_path(dst)?);
+        // SAFETY: both paths end with a 0
+        #[cfg(target_os = "macos")]
+        let done = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        // SAFETY: as above, and each argument is as `renameat2` takes it
+        #[cfg(target_os = "linux")]
+        let done = unsafe {
+            const RENAME_NOREPLACE: libc::c_uint = 1;
+            let (from, to) = (from.as_ptr(), to.as_ptr());
+            let dir = libc::AT_FDCWD;
+            libc::syscall(libc::SYS_renameat2, dir, from, dir, to, RENAME_NOREPLACE)
+        };
+        if done == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => return Err(already_exists(dst)),
+            Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL) => {}
+            _ => return Err(err),
+        }
+        // it may be what is wrong with the paths that it says so of
+        if on_disk(dst) {
+            return Err(already_exists(dst));
+        }
+    }
+    fs::rename(src, dst)
+}
+
+/// `path` as the system's functions take it
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
 }
 
 /// Move `src` to `dst` by copying it there, as it is (see [`copy`]), and then removing it, for
@@ -544,7 +588,7 @@ pub(crate) fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
         return Ok(());
     };
     // all of it is still there, so the copy goes instead
-    if !removed && remove(dst, &mut false).is_ok() {
+    if !removed && remove_copy(dst).is_ok() {
         return Err(err);
     }
     Err(io::Error::new(
@@ -597,16 +641,61 @@ fn copy_whole(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
     if on_disk(dst) {
         return Err(already_exists(dst));
     }
-    copy(src, dst, moved).inspect_err(|_| {
-        let _ = remove(dst, &mut false);
+    copy(src, dst, moved).inspect_err(|err| {
+        // something that came there meanwhile, which is not koil's to remove
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            let _ = remove_copy(dst);
+        }
     })
+}
+
+/// [`remove`] what koil copied to `path`, also what the copy has from its source that stops
+/// that: a file that is locked (on macOS), or a dir that nothing can be removed from
+fn remove_copy(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    unlock(path);
+    remove(path, &mut false)
+}
+
+/// Let what is at `path`, and in it, be removed (see [`remove_copy`]), as far as it can
+#[cfg(unix)]
+fn unlock(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = path.symlink_metadata() else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    set_flags(path, &meta, !(libc::UF_IMMUTABLE | libc::UF_APPEND), 0);
+    if meta.is_dir() {
+        let mode = meta.permissions().mode() | 0o700;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        for item in fs::read_dir(path).into_iter().flatten().flatten() {
+            unlock(&item.path());
+        }
+    }
+}
+
+/// Give what is at `path`, which has `meta`, the flags of it in `keep`, and those in `add`, if
+/// those are others (not a link, whose target would get them)
+#[cfg(target_os = "macos")]
+fn set_flags(path: &Path, meta: &fs::Metadata, keep: u32, add: u32) {
+    use std::os::macos::fs::MetadataExt;
+    let flags = meta.st_flags() & keep | add;
+    if flags != meta.st_flags()
+        && !meta.is_symlink()
+        && let Ok(path) = c_path(path)
+    {
+        // SAFETY: `path` ends with a 0
+        unsafe { libc::chflags(path.as_ptr(), flags) };
+    }
 }
 
 /// Copy a file, dir (recursively), or symlink (the link itself) from `src` to `dst`, as far as
 /// it can, see [`copy_whole`]
-/// With `moved`, it is the copy of a move ([`move_across`]), which keeps what a rename would:
-/// when each was modified and accessed, and a dir's permissions (a file's are always copied),
-/// as far as the filesystem it goes to can keep them
+/// With `moved`, it is the copy of a move ([`move_across`]), which keeps what a rename would,
+/// also when each was modified and accessed (see [`keep_metadata`]), as far as the filesystem it
+/// goes to can keep it
+/// Nothing is replaced, also not what comes where something is copied to while it is copied
 fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
     if on_disk(dst) {
         return Err(already_exists(dst));
@@ -625,7 +714,7 @@ fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
             copy(&item.path(), &dst.join(item.file_name()), moved)?;
         }
     } else if file_type.is_file() {
-        fs::copy(src, dst)?;
+        copy_file(src, dst)?;
     } else {
         // a named pipe, a socket or a device: reading a pipe would wait forever
         return Err(io::Error::new(
@@ -633,10 +722,49 @@ fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
             format!("`{}` isn't a file, a dir or a link", shown(src)),
         ));
     }
-    if moved {
-        keep_metadata(&meta, dst);
-    }
+    keep_metadata(src, &meta, dst, moved);
     Ok(())
+}
+
+/// Copy the file `src` to `dst`, with its permissions, and on macOS all that is kept with it,
+/// where on APFS it takes no room (a clone)
+/// Fails if something is at `dst`, which `fs::copy` would replace
+fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use libc::{COPYFILE_DATA, COPYFILE_EXCL, COPYFILE_METADATA};
+        // with its ACL, which a clone does not have otherwise
+        const CLONE_ACL: u32 = 0x4;
+        let (from, to) = (c_path(src)?, c_path(dst)?);
+        // SAFETY: both paths end with a 0
+        if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), CLONE_ACL) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            // another disk, or one that can not clone
+            Some(libc::ENOTSUP | libc::EXDEV) => {
+                copyfile(src, dst, COPYFILE_METADATA | COPYFILE_DATA | COPYFILE_EXCL)
+            }
+            _ => Err(err),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::File::create_new(dst)?;
+        fs::copy(src, dst).map(|_| ())
+    }
+}
+
+/// macOS' own `copyfile`, of what `flags` say
+#[cfg(target_os = "macos")]
+fn copyfile(src: &Path, dst: &Path, flags: libc::copyfile_flags_t) -> io::Result<()> {
+    let (from, to) = (c_path(src)?, c_path(dst)?);
+    // SAFETY: both paths end with a 0, and it can do without a state
+    match unsafe { libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Whether `path` is the `._` file macOS keeps the extended attributes of the file next to it
@@ -657,12 +785,32 @@ fn apple_double(path: &Path) -> bool {
         })
 }
 
-/// Give `dst`, the copy of what has `meta` (of the link itself, for a link), its times, and a
-/// dir its permissions, once everything is in it (it may not be writable, and each file
-/// copied into it changes when it was modified)
+/// Give `dst`, the copy of `src`, which has `meta` (of the link itself, for a link), what is kept
+/// with it that the copy does not have, once everything is in it (it may not be writable, and
+/// each file copied into a dir changes when it was modified)
+/// A dir always gets its permissions, or everyone could read a copy of one that only its owner
+/// could, and on macOS its extended attributes (tags, a comment, an icon), its ACL, and whether
+/// it is hidden, as a file's copy has them
+/// With `moved`, all of it, also its times, and on macOS all its flags (locked)
 /// A filesystem that can not keep one of them (a link's times, on some) keeps the rest
-fn keep_metadata(meta: &fs::Metadata, dst: &Path) {
+fn keep_metadata(src: &Path, meta: &fs::Metadata, dst: &Path, moved: bool) {
     use filetime::FileTime;
+    let _ = src;
+    if meta.is_dir() {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt;
+            let _ = copyfile(src, dst, libc::COPYFILE_ACL | libc::COPYFILE_XATTR);
+            if let Ok(now) = dst.symlink_metadata() {
+                let hidden = meta.st_flags() & libc::UF_HIDDEN;
+                set_flags(dst, &now, u32::MAX, hidden);
+            }
+        }
+        let _ = fs::set_permissions(dst, meta.permissions());
+    }
+    if !moved {
+        return;
+    }
     let accessed = FileTime::from_last_access_time(meta);
     let modified = FileTime::from_last_modification_time(meta);
     if meta.is_symlink() {
@@ -670,8 +818,13 @@ fn keep_metadata(meta: &fs::Metadata, dst: &Path) {
         return;
     }
     let _ = filetime::set_file_times(dst, accessed, modified);
-    if meta.is_dir() {
-        let _ = fs::set_permissions(dst, meta.permissions());
+    // last, as nothing of what is locked can be changed (a file's copy has them)
+    #[cfg(target_os = "macos")]
+    if meta.is_dir()
+        && let Ok(now) = dst.symlink_metadata()
+    {
+        use std::os::macos::fs::MetadataExt;
+        set_flags(dst, &now, u32::MAX, meta.st_flags() & libc::UF_SETTABLE);
     }
 }
 

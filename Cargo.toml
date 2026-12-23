@@ -46,9 +46,7 @@ typed-builder = "0.23.2"
 
 # `trash` can not restore on macOS, so koil trashes there itself, to know where the item went,
 # and asks for the trash of a volume, as a share has none
-# and asks whether a volume ignores case
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
 objc2-foundation = { version = "0.3.2", features = [
     "std",
     "NSError",
@@ -57,6 +55,11 @@ objc2-foundation = { version = "0.3.2", features = [
     "NSString",
     "NSURL",
 ] }
+
+# renames without replacing what is there, and on macOS copies a file or dir with all that is kept
+# with it, and asks whether a volume ignores case
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
 
 # tells if two paths are the same file, as a name that only differs in case can be
 [target.'cfg(windows)'.dependencies]

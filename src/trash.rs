@@ -122,8 +122,8 @@ mod platform {
     use crate::on_disk;
     use crate::sync::FileKey;
     use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL};
+    use std::io;
     use std::path::{Path, PathBuf};
-    use std::{fs, io};
 
     /// The key of the item in the trash (see [`FileKey`]), which moving it there keeps: a
     /// file trashed later with the same name, once the trash is emptied, has another (its
@@ -182,7 +182,7 @@ mod platform {
         if !in_trash(trashed) {
             return Err(not_in_trash(trashed));
         }
-        fs::rename(&trashed.id, &trashed.original)
+        crate::apply::rename_to_free(&trashed.id, &trashed.original)
     }
 
     /// Whether what was trashed is at its path in the trash still, and not something trashed

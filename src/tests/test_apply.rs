@@ -1816,6 +1816,137 @@ fn test_move_across() {
     assert_eq!(1_000_000_000, modified(&root.join("moved/a")));
 }
 
+/// What a dir has besides what is in it: its permissions, and on macOS its attributes (tags),
+/// ACL and flags, by running `ls`
+#[cfg(unix)]
+fn kept_with(dir: &Path) -> String {
+    let show = |args: &[&str]| {
+        let done = std::process::Command::new("ls")
+            .args(args)
+            .arg(dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(done.stdout).unwrap();
+        // not when, how big, or where it is
+        let mut lines = text.lines();
+        let first = lines.next().unwrap();
+        let first: Vec<&str> = first.split_whitespace().collect();
+        let flags = if args.contains(&"-ldeO") {
+            first[4]
+        } else {
+            ""
+        };
+        let rest: Vec<&str> = lines.collect();
+        format!("{} {flags} {rest:?}", first[0])
+    };
+    match cfg!(target_os = "macos") {
+        true => show(&["-ldeO"]) + &show(&["-ld@"]),
+        false => show(&["-ld"]),
+    }
+}
+
+/// A copy of a dir is as private as it is, and has what else is kept with it on macOS, as the
+/// copy of a file has, and a moved one is as it was
+#[cfg(unix)]
+#[test]
+fn test_copy_keeps_what_is_with_a_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = test_temp_dir();
+    let root = temp.path();
+    let (dir, sub) = (root.join("dir"), root.join("dir/sub"));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if cfg!(target_os = "macos") {
+        for args in [
+            ["xattr", "-w", "com.example.tag", "red"].as_slice(),
+            &["chflags", "hidden"],
+            &["chmod", "+a", "everyone allow list"],
+        ] {
+            let run = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .args([&dir, &sub])
+                .status();
+            assert!(run.unwrap().success(), "{args:?}");
+        }
+    }
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+    let kept = [&dir, &sub].map(|dir| kept_with(dir));
+    let has = |to: &str| [root.join(to), root.join(to).join("sub")].map(|dir| kept_with(&dir));
+
+    Action::Copy(dir.clone(), root.join("copy")).run().unwrap();
+    assert_eq!(kept, has("copy"));
+    assert_eq!("y", fs::read_to_string(root.join("copy/sub/y")).unwrap());
+    fs::set_permissions(root.join("copy/sub"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // what is in `sub` can be removed again, so it is moved
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o750)).unwrap();
+    let kept = [&dir, &sub].map(|dir| kept_with(dir));
+    crate::apply::move_across(&dir, &root.join("moved")).unwrap();
+    assert_eq!(kept, has("moved"));
+}
+
+/// A move across that can remove nothing of what it copied leaves no copy, also of a locked file,
+/// whose copy is locked too
+#[cfg(target_os = "macos")]
+#[test]
+fn test_move_across_of_a_locked_file() {
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let lock = |flag: &str| {
+        let locked = std::process::Command::new("chflags")
+            .args([flag, "dir/sub/y", "dir/sub", "a"])
+            .current_dir(temp.path())
+            .status();
+        assert!(locked.unwrap().success());
+    };
+    lock("uchg");
+    for path in ["a", "dir/sub"] {
+        let (from, to) = (temp.path().join(path), temp.path().join("moved"));
+        let error = crate::apply::move_across(&from, &to).unwrap_err();
+        assert_eq!(io::ErrorKind::PermissionDenied, error.kind(), "{path}");
+        assert!(!error.to_string().contains("was copied"), "{error}");
+        assert_eq!(before, snapshot(temp.path()));
+    }
+    lock("nouchg");
+}
+
+/// What comes where something is renamed or copied to, right after that was checked, stays: each
+/// tries to make the path at the same moment, and only one of them can
+#[test]
+fn test_never_overwrites_what_just_came() {
+    // Windows' rename has only the check
+    let kinds: &[bool] = if cfg!(windows) {
+        &[true]
+    } else {
+        &[true, false]
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+    for &copy in kinds {
+        for _ in 0..200 {
+            fs::write(&from, "ours").unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (theirs, ours) = std::thread::scope(|s| {
+                let theirs = s.spawn(|| {
+                    start.wait();
+                    fs::File::create_new(&to)
+                        .and_then(|mut file| io::Write::write_all(&mut file, b"theirs"))
+                });
+                start.wait();
+                let action = match copy {
+                    true => Action::Copy(from.clone(), to.clone()),
+                    false => Action::Rename(from.clone(), to.clone()),
+                };
+                let ours = action.run();
+                (theirs.join().unwrap(), ours)
+            });
+            assert!(theirs.is_ok() != ours.is_ok(), "{theirs:?} {ours:?}");
+            let expected = if ours.is_ok() { "ours" } else { "theirs" };
+            assert_eq!(expected, fs::read_to_string(&to).unwrap());
+            fs::remove_file(&to).unwrap();
+        }
+    }
+}
+
 #[test]
 fn test_move_across_never_overwrites() {
     let temp = test_temp_dir();
@@ -1855,11 +1986,17 @@ fn test_move_across_fails_whole() {
     assert_eq!(before, snapshot(root));
 
     // `dir/x` is removed, then `dir/sub/y` can not be: the copy stays, as it is all of it now
+    // But if the disk lists `dir/sub` first, nothing is removed, so the copy is
     set_mode("dir/sub", 0o555);
+    let first = fs::read_dir(root.join("dir")).unwrap().next().unwrap();
     let after = snapshot(&root.join("dir"));
     let error = crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap_err();
-    assert!(error.to_string().contains("was copied to"), "{error}");
     set_mode("dir/sub", 0o755);
+    if first.unwrap().file_name() == "sub" {
+        assert_eq!(before, snapshot(root));
+        return;
+    }
+    assert!(error.to_string().contains("was copied to"), "{error}");
     set_mode("moved/sub", 0o755);
     assert_eq!(after, snapshot(&root.join("moved")));
     assert!(root.join("dir/sub/y").exists());
