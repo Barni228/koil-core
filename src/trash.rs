@@ -126,7 +126,8 @@ mod platform {
     use std::{fs, io};
 
     /// The key of the item in the trash (see [`FileKey`]), which moving it there keeps: a
-    /// file trashed later with the same name, once the trash is emptied, has another
+    /// file trashed later with the same name, once the trash is emptied, has another (its
+    /// device is not compared, as it is only the disk's until it is ejected)
     pub(crate) type Stamp = FileKey;
 
     /// Whether the volume of `path` has a trash: `NSFileManager` finds the one for it, or
@@ -188,7 +189,7 @@ mod platform {
     /// there later
     fn in_trash(trashed: &Trashed) -> bool {
         match trashed.stamp {
-            Some(stamp) => FileKey::at(&trashed.id) == Some(stamp),
+            Some(stamp) => FileKey::at(&trashed.id).is_some_and(|key| key.same_on_disk(stamp)),
             None => on_disk(&trashed.id),
         }
     }

@@ -41,6 +41,18 @@ impl FileKey {
         (created != 0).then_some(FileKey(created, u64::from(meta.is_dir()), 0))
     }
 
+    /// Whether what has this key is what had `other` on the same disk, maybe before the disk was
+    /// ejected and came back: its device is another number then
+    #[cfg(target_os = "macos")]
+    pub(crate) fn same_on_disk(self, other: FileKey) -> bool {
+        // ExFAT keeps no inode for an empty file, and macOS makes one up, from the highest down,
+        // each time
+        let made_up = |inode: u64| inode > u64::MAX / 2;
+        let FileKey(_, inode, created) = self;
+        let FileKey(_, other_inode, other_created) = other;
+        created == other_created && (inode == other_inode || made_up(inode) && made_up(other_inode))
+    }
+
     #[cfg(not(any(unix, windows)))]
     fn of(_meta: &fs::Metadata) -> Option<FileKey> {
         None

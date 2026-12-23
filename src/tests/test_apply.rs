@@ -2250,6 +2250,31 @@ fn test_trash_of_a_new_disk() {
     );
 }
 
+/// What was trashed can be restored in another session once its disk was ejected and came back
+/// with another device number, which a history kept in a file still has
+#[cfg(target_os = "macos")]
+#[test]
+fn test_undo_delete_on_a_disk_that_came_back() {
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let mut koil = temp_koil(&temp);
+    koil.update(&[keep(&koil, "b")]).unwrap();
+    koil.apply().unwrap();
+    let kept = serde_json::to_string(koil.history()).unwrap();
+    // each stamp starts with the device
+    use std::os::unix::fs::MetadataExt;
+    let device = |n: u64| format!("\"stamp\":[{n},");
+    let now = temp.path().metadata().unwrap().dev();
+    assert_eq!(2, kept.matches(&device(now)).count(), "{kept}");
+    let kept = kept.replace(&device(now), &device(now + 1));
+
+    let mut koil = temp_koil(&temp);
+    koil.set_history(serde_json::from_str(&kept).unwrap());
+    assert_eq!(None, koil.undoable().unwrap()[0].blocked);
+    koil.undo().unwrap();
+    assert_eq!(before, snapshot(temp.path()));
+}
+
 /// A dir on a network share (SMB) in the dir `KOIL_TEST_SHARE` names, which CI's Windows makes
 /// on itself (`\\localhost\...`), or one mounted on macOS; `None` if it is not set
 fn share() -> Option<TempDir> {
