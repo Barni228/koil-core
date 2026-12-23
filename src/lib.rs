@@ -229,9 +229,17 @@ impl Applied {
     }
 }
 
-/// What an apply or an undo just did, which [`Koil::recording`] gives while it runs
+/// What an apply or an undo just did, or is about to do, which [`Koil::recording`] gives while it
+/// runs
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ran {
+    /// The apply at `time` is about to do what `undo` reverts (not said of a delete)
+    Applying {
+        time: SystemTime,
+        #[serde(with = "serde_path")]
+        dir: PathBuf,
+        undo: Undo,
+    },
     /// The apply at `time`, with `dir` open, did what `undo` reverts
     Applied {
         time: SystemTime,
@@ -239,6 +247,8 @@ pub enum Ran {
         dir: PathBuf,
         undo: Undo,
     },
+    /// An undo is about to run this step of the apply at `time`
+    Undoing { time: SystemTime, step: Undo },
     /// An undo ran this step of the apply at `time`
     Undone { time: SystemTime, step: Undo },
 }
@@ -247,10 +257,22 @@ impl Ran {
     /// `history` (see [`Koil::history`]) with what was recorded in `ran`, in order, and not kept
     /// in it, as koil was stopped before it was done (the program was killed): an apply that is
     /// not in it, as far as it ran, and without the steps that were undone
-    pub fn recover(mut history: Vec<Applied>, ran: impl IntoIterator<Item = Ran>) -> Vec<Applied> {
+    /// If the last is only about to be done, the disk says whether it was
+    pub fn recover(mut history: Vec<Applied>, mut ran: Vec<Ran>) -> Vec<Applied> {
+        let last = match ran.pop() {
+            Some(Ran::Applying { time, dir, undo }) => {
+                (undo.has_what_it_reverts()).then_some(Ran::Applied { time, dir, undo })
+            }
+            Some(Ran::Undoing { time, step }) => {
+                step.was_run().then_some(Ran::Undone { time, step })
+            }
+            last => last,
+        };
         let mut new: BTreeMap<SystemTime, (PathBuf, Vec<Undo>)> = BTreeMap::new();
-        for ran in ran {
+        for ran in ran.into_iter().chain(last) {
             match ran {
+                // it was done, which comes after it, or it failed
+                Ran::Applying { .. } | Ran::Undoing { .. } => {}
                 Ran::Applied { time, dir, undo } => {
                     let (_, steps) = new.entry(time).or_insert_with(|| (dir, Vec::new()));
                     steps.push(undo);
@@ -995,7 +1017,7 @@ impl Koil {
         copies
     }
 
-    /// Runs `run`, and calls `record` right after each step that an apply, a
+    /// Runs `run`, and calls `record` right before and after each step that an apply, a
     /// [`Koil::create_now`] or an undo in it runs, on the thread it runs on
     /// A frontend keeps each in a file, as [`Koil::history`] has them only once all of it ran,
     /// and if it is killed before that, what was done could not be undone; then
@@ -1466,6 +1488,15 @@ impl Koil {
         for (i, action) in actions.iter().enumerate() {
             // before it is gone from there
             let was_dir = action.removes().is_some_and(Path::is_dir);
+            if let Some(Recorder(record)) = &self.record
+                && let Some(undo) = action.undo_ahead()
+            {
+                record(&Ran::Applying {
+                    time,
+                    dir: self.current_dir.clone(),
+                    undo,
+                });
+            }
             let ran = match action.deletes_for_good() {
                 Some(path) if for_good.allows(path) => {
                     apply::delete_for_good(path).map(|()| Some(Undo::Lost(path.to_path_buf())))
@@ -1537,6 +1568,12 @@ impl Koil {
                     removed.insert(path.clone());
                     // before it is gone from there
                     was_dir = path.is_dir();
+                }
+                if let Some(Recorder(record)) = &self.record {
+                    record(&Ran::Undoing {
+                        time,
+                        step: step.clone(),
+                    });
                 }
                 let undone = match step.deletes_for_good() {
                     Some(path) if for_good.allows(path) => apply::delete_for_good(path),

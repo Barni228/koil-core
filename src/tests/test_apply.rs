@@ -975,7 +975,8 @@ fn test_recording() {
     koil.update(&entries).unwrap();
     koil.recording(record(), |koil| koil.apply()).unwrap();
     let applied = std::mem::take(&mut *ran.lock().unwrap());
-    assert_eq!(4, applied.len());
+    // the delete only once it is done
+    assert_eq!(3 + 4, applied.len());
     // kept in a file, as text
     let kept = serde_json::to_string(&applied).unwrap();
     let applied: Vec<Ran> = serde_json::from_str(&kept).unwrap();
@@ -984,16 +985,36 @@ fn test_recording() {
     // nothing changes if it was kept
     assert_eq!(history, Ran::recover(history.clone(), applied.clone()));
 
-    // only the first two were done: only they are in the history
-    let some = Ran::recover(Vec::new(), applied[..2].to_vec());
-    assert_eq!((1, 2), (some.len(), some[0].steps.len()));
+    // only a part was done, which then is all there is in the history: for one that was about
+    // to be, the disk says whether it was, and here all were
+    let is_done = |ran: &&Ran| matches!(ran, Ran::Applied { .. } | Ran::Undone { .. });
+    for len in 1..=applied.len() {
+        let recovered = Ran::recover(Vec::new(), applied[..len].to_vec());
+        let steps: Vec<Undo> = (applied[..len].iter().filter(is_done))
+            .chain(applied[len - 1..len].iter().filter(|ran| !is_done(ran)))
+            .map(|ran| match ran {
+                Ran::Applied { undo, .. } | Ran::Applying { undo, .. } => undo.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            vec![Applied::new(history[0].time, history[0].dir.clone(), steps)],
+            recovered
+        );
+    }
 
     // an undo that was stopped after two steps leaves the others
     koil.recording(record(), |koil| koil.undo()).unwrap();
     let undone = std::mem::take(&mut *ran.lock().unwrap());
-    assert_eq!(history[0].steps.len(), undone.len());
-    let left = Ran::recover(history.clone(), undone[..2].to_vec());
+    assert_eq!(2 * history[0].steps.len(), undone.len());
+    let left = Ran::recover(history.clone(), undone[..4].to_vec());
     assert_eq!(history[0].steps[2..], left[0].steps);
+    // or once it did the second, before it could say so
+    assert_eq!(left, Ran::recover(history.clone(), undone[..3].to_vec()));
+    // what was about to be applied is not there now, so it was not done
+    for ran in applied.into_iter().filter(|ran| !is_done(&ran)) {
+        assert!(Ran::recover(Vec::new(), vec![ran]).is_empty());
+    }
     assert!(Ran::recover(history, undone).is_empty());
     assert_eq!(before, snapshot(temp.path()));
 

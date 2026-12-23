@@ -35,11 +35,7 @@ impl Action {
                 if n.is_dir() {
                     return Ok(None);
                 }
-                // with the dirs it is in that are not there (deleted since they were read)
-                let first = (n.ancestors().take_while(|dir| !on_disk(dir)))
-                    .last()
-                    .unwrap_or(n)
-                    .to_path_buf();
+                let first = first_missing(n);
                 fs::create_dir_all(n)?;
                 Undo::Trash(first)
             }
@@ -63,6 +59,17 @@ impl Action {
         Ok(Some(undo))
     }
 
+    /// The step that would revert this action, before it is run, where that can be told: not a
+    /// delete, as the trash says where it puts what it is given, nor what changes nothing
+    pub(crate) fn undo_ahead(&self) -> Option<Undo> {
+        match self {
+            Action::CreateFile(n) | Action::Copy(_, n) => Some(Undo::Trash(n.clone())),
+            Action::CreateDir(n) => (!n.is_dir()).then(|| Undo::Trash(first_missing(n))),
+            Action::Rename(s, d) => Some(Undo::Rename(d.clone(), s.clone())),
+            Action::DeleteFile(_) | Action::DeleteDir(_) => None,
+        }
+    }
+
     /// What the action does, like `move a -> b`, with each path as `show` gives it (see
     /// [`KoilError::message`](crate::KoilError::message))
     pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
@@ -75,6 +82,13 @@ impl Action {
             Action::Copy(s, d) => format!("copy {} -> {}", show(s), show(d)),
         }
     }
+}
+
+/// The first dir that making the dir `path` makes: with the dirs it is in that are not there
+/// (deleted since they were read)
+fn first_missing(path: &Path) -> PathBuf {
+    let missing = path.ancestors().take_while(|dir| !on_disk(dir));
+    missing.last().unwrap_or(path).to_path_buf()
 }
 
 /// [`Action::message`] with full paths
@@ -119,6 +133,27 @@ impl Undo {
             }
         }
         Ok(())
+    }
+
+    /// Whether what this step reverts was done, for one that was about to be when koil was
+    /// stopped, as its action checks that what it makes is not there
+    pub(crate) fn has_what_it_reverts(&self) -> bool {
+        match self {
+            Undo::Trash(n) => on_disk(n),
+            // both are there while it is copied to another filesystem
+            Undo::Rename(from, to) => on_disk(from) && !on_disk(to),
+            Undo::Restore(_) | Undo::Lost(_) => false,
+        }
+    }
+
+    /// Whether this step was run, for one that was about to be when koil was stopped
+    pub(crate) fn was_run(&self) -> bool {
+        match self {
+            Undo::Trash(n) => !on_disk(n),
+            Undo::Rename(from, to) => !on_disk(from) && on_disk(to),
+            Undo::Restore(t) => on_disk(&t.original),
+            Undo::Lost(_) => false,
+        }
     }
 
     /// What the step does, like `move a -> b`, with each path as `show` gives it (see
