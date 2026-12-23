@@ -1967,6 +1967,71 @@ fn test_undo_what_was_made_where_there_is_no_trash() {
     assert_eq!(before, snapshot(temp.path()));
 }
 
+/// A new disk (an image, mounted out of Finder's sight), unmounted once dropped, with the dir it
+/// is mounted at
+#[cfg(target_os = "macos")]
+struct NewDisk(TempDir);
+
+#[cfg(target_os = "macos")]
+impl NewDisk {
+    fn new() -> NewDisk {
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("disk.dmg");
+        let run = |args: &[&str], path: &Path| {
+            let done = std::process::Command::new("hdiutil")
+                .args(args)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        run(&["create", "-quiet", "-size", "5m", "-fs", "HFS+"], &image);
+        let disk = NewDisk(temp);
+        fs::create_dir(disk.path()).unwrap();
+        let at = disk.path().display().to_string();
+        run(
+            &["attach", "-quiet", "-nobrowse", "-mountpoint", &at],
+            &image,
+        );
+        disk
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.path().join("disk")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NewDisk {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(self.path())
+            .status();
+    }
+}
+
+/// A disk nothing was trashed on yet has a trash, which trashing there makes: it was taken for
+/// one that has none, and what was deleted there was deleted for good
+#[cfg(target_os = "macos")]
+#[test]
+fn test_trash_of_a_new_disk() {
+    let disk = NewDisk::new();
+    fs::write(disk.path().join("a"), "a").unwrap();
+    let mut koil = Koil::default();
+    koil.open(disk.path()).unwrap();
+    koil.update(&[]).unwrap();
+    let all = all_changes(&koil);
+    assert_eq!(None, all[0].deletes_for_good());
+    koil.apply().unwrap();
+    assert!(!disk.path().join("a").exists());
+    koil.undo().unwrap();
+    assert_eq!(
+        Some("a".to_string()),
+        fs::read_to_string(disk.path().join("a")).ok()
+    );
+}
+
 /// A dir on a network share (SMB) in the dir `KOIL_TEST_SHARE` names, which CI's Windows makes
 /// on itself (`\\localhost\...`), or one mounted on macOS; `None` if it is not set
 fn share() -> Option<TempDir> {

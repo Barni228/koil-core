@@ -35,9 +35,10 @@ pub struct Trashed {
 /// deletes it for good only where user says so (the `for_good` of
 /// [`Koil::apply_only`](crate::Koil::apply_only) and the undos). A path that is not there yet is
 /// told by the closest dir it would be in
-/// macOS asks `NSFileManager` for the trash of its volume, Windows goes by its drive's type
-/// (only a fixed one has a recycle bin); the freedesktop trash (Linux) has one on every volume,
-/// or fails to trash without deleting anything, and so does the web's
+/// macOS asks `NSFileManager` for the trash of its volume, which makes it if nothing was
+/// trashed there yet, Windows goes by its drive's type (only a fixed one has a recycle bin);
+/// the freedesktop trash (Linux) has one on every volume, or fails to trash without deleting
+/// anything, and so does the web's
 pub fn has_trash(path: &Path) -> bool {
     #[cfg(test)]
     if no_trash_here(path) {
@@ -73,7 +74,7 @@ pub(crate) fn no_trash(path: &Path) -> io::Error {
 }
 
 /// The closest of `path` and the dirs it is in that is there, which tells where it would be
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn closest_there(path: &Path) -> &Path {
     (path.ancestors())
         .find(|p| !p.as_os_str().is_empty() && on_disk(p))
@@ -117,7 +118,7 @@ fn not_in_trash(trashed: &Trashed) -> io::Error {
 // so on macOS it is trashed with `NSFileManager`, which returns the path inside the trash
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{Trashed, closest_there, not_in_trash};
+    use super::{Trashed, not_in_trash};
     use crate::on_disk;
     use crate::sync::FileKey;
     use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL};
@@ -129,16 +130,17 @@ mod platform {
     pub(crate) type Stamp = FileKey;
 
     /// Whether the volume of `path` has a trash: `NSFileManager` finds the one for it, or
-    /// says the feature is not supported (an SMB share has none)
-    /// A dir's URL ends with a `/`, as a share's mount point without it is taken for a file in
-    /// the dir it is in, on another volume
+    /// says the feature is not supported (an SMB share has none, nor a disk that can only be
+    /// read)
+    /// It is asked to make it (`create`), as trashing there would: on a disk nothing was
+    /// trashed on yet (a new one), it says the same as for a share otherwise, and what could be
+    /// trashed was deleted for good. On a share that makes nothing
+    /// Asked of the closest dir, as it makes no trash for a file. Its URL ends with a `/`, as a
+    /// share's mount point without it is taken for a file in the dir it is in, on another volume
     pub fn has_trash(path: &Path) -> bool {
-        let there = closest_there(path);
-        let url = match there.is_dir() {
-            true => NSURL::from_directory_path(there),
-            false => NSURL::from_file_path(there),
-        };
-        let Some(url) = url else {
+        let is_dir = |p: &&Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+        let dir = path.ancestors().find(is_dir).unwrap_or(path);
+        let Some(url) = NSURL::from_directory_path(dir) else {
             return true;
         };
         NSFileManager::defaultManager()
@@ -146,7 +148,7 @@ mod platform {
                 NSSearchPathDirectory::TrashDirectory,
                 NSSearchPathDomainMask::UserDomainMask,
                 Some(&url),
-                false,
+                true,
             )
             .is_ok()
     }
