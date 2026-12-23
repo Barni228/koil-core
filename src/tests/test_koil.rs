@@ -1250,6 +1250,124 @@ fn test_into_itself_through_other_moves() {
     );
 }
 
+/// A dir that takes the place of a deleted one, or that another goes through, is not that one
+#[test]
+fn test_into_a_dir_that_takes_a_place() {
+    // `b` is deleted, and `a` renamed to it, with a new file in it
+    let (temp, mut koil) = koil_with(&["a/", "a/1", "b/", "b/2"]);
+    let a = id(&koil, "a");
+    koil.update(&[with_id(a, "b/"), without_id("a/new")])
+        .unwrap();
+    koil.apply().unwrap();
+    assert!(temp.path().join("b/new").exists());
+    assert!(!temp.path().join("b/2").exists());
+
+    // `b/in` goes out of `b`, which is deleted, with a new file in it
+    let (temp, mut koil) = koil_with(&["b/", "b/in/", "b/2"]);
+    koil.open("b").unwrap();
+    let inside = id(&koil, "in");
+    koil.update(&[keep(&koil, "2")]).unwrap();
+    koil.open("..").unwrap();
+    koil.update(&[with_id(inside, "out/"), without_id("b/in/new")])
+        .unwrap();
+    koil.apply().unwrap();
+    assert!(temp.path().join("out/new").exists());
+
+    // `c` goes into `a`, which is renamed to `c`
+    let (temp, mut koil) = koil_with(&["a/", "a/1", "c/", "c/2"]);
+    let entries = [
+        with_id(id(&koil, "a"), "c/"),
+        with_id(id(&koil, "c"), "a/c/"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    assert!(temp.path().join("c/1").exists());
+    assert!(temp.path().join("c/c/2").exists());
+    koil.undo().unwrap();
+    assert_eq!(vec!["a/", "c/"], names(&koil));
+}
+
+/// What a dir that is renamed or copied brings with it takes the names it has there
+#[test]
+fn test_taken_in_a_dir_that_goes_there() {
+    let exists = |name: &str| EntryErrorKind::AlreadyExists(name.into());
+    let files = ["a/", "a/x", "a/sub/", "a/sub/z", "y"];
+    let check = |koil: &Koil, entries: &[Entry]| {
+        let mut koil = koil.clone();
+        errors(koil.update(entries).map(|_| koil))
+    };
+    let (temp, mut koil) = koil_with(&files);
+    let (a, y) = (id(&koil, "a"), id(&koil, "y"));
+    for copied in [false, true] {
+        let dir = |more: &[Entry]| {
+            let mut entries = vec![with_id(a, "b/")];
+            entries.extend(copied.then(|| keep(&koil, "a/")));
+            entries.extend(more.to_vec());
+            entries
+        };
+        let at = 1 + usize::from(copied);
+        let taken = |name| vec![(at, exists(name))];
+        assert_eq!(taken("b/x"), check(&koil, &dir(&[without_id("b/x")])));
+        assert_eq!(taken("b/x"), check(&koil, &dir(&[with_id(y, "b/x")])));
+        assert_eq!(taken("b/sub"), check(&koil, &dir(&[without_id("b/sub")])));
+        // nor can anything go in a file it brings
+        let in_file = EntryErrorKind::NotADirectory("b/x".into());
+        assert_eq!(
+            vec![(at, in_file)],
+            check(&koil, &dir(&[without_id("b/x/new")]))
+        );
+        // but other names are free, and a new dir there is the one it brings
+        let fine = [
+            without_id("b/new"),
+            without_id("b/sub/"),
+            without_id("b/sub/new"),
+        ];
+        koil.check(&dir(&fine)).unwrap();
+    }
+
+    // a name is free once what has it goes from the dir, but not in a copy of it
+    koil.open("a").unwrap();
+    koil.update(&[keep(&koil, "sub/")]).unwrap();
+    koil.open("..").unwrap();
+    koil.update(&[with_id(a, "b/"), with_id(y, "b/x")]).unwrap();
+    let copied = [keep(&koil, "a/"), with_id(a, "b/"), with_id(y, "b/x")];
+    assert_eq!(vec![(2, exists("b/x"))], check(&koil, &copied));
+    koil.update(&[with_id(a, "b/"), with_id(y, "b/x")]).unwrap();
+    koil.apply().unwrap();
+    assert_eq!("y", fs::read_to_string(temp.path().join("b/x")).unwrap());
+
+    // two that go to one path, one of them in the dir as it is now
+    let (_temp, mut koil) = koil_with(&files);
+    let (a, y) = (id(&koil, "a"), id(&koil, "y"));
+    let entries = [with_id(a, "b/"), without_id("a/new"), with_id(y, "b/new")];
+    assert_eq!(vec![(2, exists("b/new"))], check(&koil, &entries));
+    // or written in another listing, before the dir goes there
+    koil.update(&[keep(&koil, "a/"), keep(&koil, "y"), without_id("b/x")])
+        .unwrap();
+    let entries = [with_id(a, "b/"), keep(&koil, "y")];
+    assert_eq!(vec![(0, exists("b/x"))], check(&koil, &entries));
+}
+
+/// A dir moved into another in one listing, and the other into it, when it was a copy until its
+/// entry is deleted, which has no entry to say it of: nothing is applied, rather than half
+#[test]
+fn test_moved_into_each_other_by_a_delete() {
+    let (_temp, mut koil) = koil_with(&["a/", "a/e/", "f/"]);
+    let (a, f) = (id(&koil, "a"), id(&koil, "f"));
+    koil.update(&[with_id(a, "f/a/"), keep(&koil, "f/")])
+        .unwrap();
+    koil.open("a/e").unwrap();
+    koil.update(&[with_id(f, "f/")]).unwrap();
+    koil.open("../..").unwrap();
+    koil.update(&[]).unwrap();
+    let result = koil.apply();
+    assert!(
+        matches!(result, Err(KoilError::ApplyFailed { done: 0, .. })),
+        "{result:?}"
+    );
+    assert!(koil.history().is_empty());
+}
+
 #[test]
 fn test_into_deleted() {
     let into_deleted = |name: &str| EntryErrorKind::IntoDeleted(name.into());

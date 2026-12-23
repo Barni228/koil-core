@@ -774,6 +774,7 @@ impl Koil {
     /// Nothing is deleted for good: a delete where there is no trash fails with
     /// [`KoilError::NoTrash`] before anything runs (see [`Koil::apply_only`] for doing it)
     pub fn apply(&mut self) -> Result<Report, KoilError> {
+        can_move(&self.diff.clone().actions())?;
         let actions = self.compute_actions();
         self.run_actions(&actions)
     }
@@ -798,6 +799,7 @@ impl Koil {
         let actions: Vec<Action> = (self.pick(|a| picked.contains(a)).into_iter())
             .filter_map(|(action, applied)| applied.then_some(action))
             .collect();
+        can_move(&actions)?;
         let steps = planner::plan_actions(&actions, on_disk, Path::is_dir);
         self.run_keeping(&steps, &ForGood::only(for_good))
     }
@@ -1953,6 +1955,8 @@ impl Koil {
         let changed = written.iter().filter_map(|(_, _, index)| *index);
         (self.diff).renamed_last(changed.collect::<BTreeSet<_>>(), &was_renamed);
         let outcome = self.diff.outcome();
+        let clashes = self.clashes(&written, &outcome, &spelling);
+        errors.extend(clashes);
         let mut warnings = Vec::new();
         for (i, path, index) in written {
             let mut error = |kind| errors.push(EntryError { entry: i, kind });
@@ -1988,7 +1992,8 @@ impl Koil {
             if !is_dir && around_elsewhere.contains(key.as_ref()) && !on_disk(&path) {
                 error(EntryErrorKind::NotADirectory(name()));
             }
-            if let Some(dir) = outcome.deleted_around(&path) {
+            let way = outcome.way(&path);
+            if let Some(dir) = way.deleted {
                 let dir = self.relative(dir).unwrap_or_else(|| with_slashes(dir));
                 error(EntryErrorKind::IntoDeleted(dir));
             }
@@ -1998,7 +2003,7 @@ impl Koil {
                 let before = &self.ids[index];
                 inside(before, &path)
                     || outcome.renamed_to(before) == Some(path.as_path())
-                        && (outcome.carried(&path).iter()).any(|p| inside(before, p))
+                        && way.by.contains(&before.as_path())
             });
             if into_itself {
                 error(EntryErrorKind::IntoItself(name()));
@@ -2019,6 +2024,72 @@ impl Koil {
             true => Ok(warnings),
             false => Err(UpdateError { errors, warnings }),
         }
+    }
+
+    /// The entries of `written` (each with its path) that put something where a dir that is
+    /// renamed or copied brings something else with it, or that bring something where another
+    /// entry puts something, in any listing: the apply would fail halfway, as it is not there
+    /// yet for [`Koil::taken`] to find
+    fn clashes(
+        &self,
+        written: &[(usize, PathBuf, Option<usize>)],
+        outcome: &Outcome,
+        spelling: &Spelling,
+    ) -> Vec<EntryError> {
+        if !outcome.brings_any() {
+            return Vec::new();
+        }
+        let entries: HashMap<&Path, usize> = (written.iter())
+            .map(|(i, path, _)| (path.as_path(), *i))
+            .collect();
+        let afters = (self.diff.with_id.values())
+            .flat_map(|(before, afters)| afters.iter().filter(move |p| *p != before));
+        let mut made: Vec<&Path> = (self.diff.without_id.keys())
+            .chain(afters)
+            .map(PathBuf::as_path)
+            .collect();
+        made.sort_unstable();
+        // `mkdir -p` does nothing to a dir that is already there
+        let new_dir = |path: &Path| self.diff.without_id.get(path) == Some(&true);
+        let shown = |path: &Path| self.relative(path).unwrap_or_else(|| with_slashes(path));
+        let mut ends: HashMap<PathBuf, &Path> = HashMap::new();
+        let mut errors = Vec::new();
+        for path in made {
+            // an entry that is there itself, or the dir that brings what is in the way
+            let entry = |other: Option<&Path>| {
+                let dir = outcome.brought_in(path);
+                [Some(path), other, dir]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|p| entries.get(p).copied())
+            };
+            let is_file = |dir: &&Path| outcome.brought(dir).is_some_and(|there| !there.is_dir());
+            let kind = if let Some(file) = path.ancestors().skip(1).find(is_file) {
+                Some((None, EntryErrorKind::NotADirectory(shown(file))))
+            } else if let Some(there) = outcome.brought(path) {
+                (!(new_dir(path) && there.is_dir()))
+                    .then(|| (None, EntryErrorKind::AlreadyExists(shown(path))))
+            } else {
+                let way = outcome.way(path);
+                let end = spelling.key(&way.to).into_owned();
+                match ends.get(&end) {
+                    _ if way.deleted.is_some() => None,
+                    Some(other) if !(new_dir(path) && new_dir(other)) => {
+                        Some((Some(*other), EntryErrorKind::AlreadyExists(shown(path))))
+                    }
+                    _ => {
+                        ends.insert(end, path);
+                        None
+                    }
+                }
+            };
+            if let Some((other, kind)) = kind
+                && let Some(entry) = entry(other)
+            {
+                errors.push(EntryError { entry, kind });
+            }
+        }
+        errors
     }
 
     /// Whether something is at `path` on disk, which is not deleted or moved away in
@@ -2100,6 +2171,20 @@ fn can_delete(actions: &[Action], for_good: &ForGood) -> Result<(), KoilError> {
     match refused {
         Some(path) => Err(KoilError::NoTrash(path.to_path_buf())),
         None => Ok(()),
+    }
+}
+
+/// Fails with [`KoilError::ApplyFailed`] if one of `actions`, which none of ran yet, moves a dir
+/// into itself (see [`diff::moved_into_itself`]), which would fail halfway
+fn can_move(actions: &[Action]) -> Result<(), KoilError> {
+    match diff::moved_into_itself(actions) {
+        Some(action @ Action::Rename(from, to)) => Err(KoilError::ApplyFailed {
+            action: action.clone(),
+            done: 0,
+            total: actions.len(),
+            source: apply::into_itself(from, to),
+        }),
+        _ => Ok(()),
     }
 }
 

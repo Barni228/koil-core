@@ -176,7 +176,7 @@ impl Diff {
     /// of its actions, in the order they ran (see [`crate::Koil::apply_only`]), each with
     /// whether it moved or deleted a dir: what they made is not new anymore, what they deleted
     /// is gone with what was inside it, and the rest follows what they moved: an ID's path, and
-    /// a path written inside a renamed dir, which goes with it (see [`Outcome::carried`]), but
+    /// a path written inside a renamed dir, which goes with it (see [`Outcome::way`]), but
     /// not one written where the dir was, which the rename freed for it, nor one written inside
     /// a file, which has nothing inside: it goes in the new dir made there
     pub fn after_steps<'a>(&mut self, steps: impl IntoIterator<Item = (&'a Action, bool)>) {
@@ -516,6 +516,8 @@ pub struct Outcome<'a> {
     deleted: HashSet<&'a Path>,
     /// Where each dir it renames goes, as [`Diff::actions`] picks it
     renamed: HashMap<&'a Path, &'a Path>,
+    /// The dirs it renames or copies, by where to, and whether it is a copy
+    brings: HashMap<&'a Path, (&'a Path, bool)>,
     diff: &'a Diff,
     /// Its changes by the files they are of, only read for a path that none of them has (see
     /// [`Outcome::frees`])
@@ -531,10 +533,15 @@ impl Diff {
             .collect();
         let mut deleted = HashSet::new();
         let mut renamed = HashMap::new();
+        let mut brings = HashMap::new();
         for (before, afters) in self.with_id.values() {
             if !before.is_dir() {
                 files.extend(afters.iter().map(PathBuf::as_path));
                 continue;
+            }
+            let moved = afters.last().filter(|_| !afters.contains(before));
+            for after in afters.iter().filter(|after| *after != before) {
+                brings.insert(after.as_path(), (before.as_path(), Some(after) != moved));
             }
             match afters.last() {
                 None => {
@@ -551,6 +558,7 @@ impl Diff {
             gone: self.gone_files(),
             deleted,
             renamed,
+            brings,
             diff: self,
             by_file: OnceCell::new(),
         }
@@ -595,32 +603,107 @@ impl Outcome<'_> {
         self.renamed.get(path).copied()
     }
 
-    /// Each path that what is written at `path` is at while the changes are applied, `path`
-    /// first: a path inside a dir that is renamed is inside the old one, so it goes with it
-    /// (see [`planner::plan_actions`]), the deepest dir first
-    pub fn carried(&self, path: &Path) -> Vec<PathBuf> {
-        let mut at = vec![path.to_path_buf()];
-        // each rename carries it at most once, unless dirs are moved into each other
-        for _ in 0..self.renamed.len() {
-            let last = at.last().unwrap();
-            let renamed = |dir: &Path| Some((dir.to_path_buf(), *self.renamed.get(dir)?));
-            let Some((dir, to)) = last.ancestors().skip(1).find_map(renamed) else {
+    /// Where what is written at `path` goes while the changes are applied: a path inside a dir
+    /// that is renamed is inside the old one, so it goes with it (see
+    /// [`planner::plan_actions`]), and again with a dir that is renamed around where that goes,
+    /// as it was before: what is there after is another one
+    pub fn way(&self, path: &Path) -> Way<'_> {
+        let mut way = Way {
+            by: Vec::new(),
+            deleted: None,
+            to: path.to_path_buf(),
+        };
+        let mut at = path;
+        // the closest dir around it that goes somewhere takes it along
+        while let Some(dir) = (at.ancestors().skip(1))
+            .find(|dir| self.deleted.contains(dir) || self.renamed.contains_key(dir))
+        {
+            let Some((&dir, &to)) = self.renamed.get_key_value(dir) else {
+                way.deleted = self.deleted.get(dir).copied();
                 break;
             };
-            let next = rebase(last, &dir, to).unwrap();
-            at.push(next);
+            // dirs moved into each other go round
+            if way.by.contains(&dir) {
+                break;
+            }
+            way.by.push(dir);
+            way.to = rebase(&way.to, dir, to).unwrap();
+            at = to;
         }
-        at
+        way
     }
 
-    /// The deleted dir that what is written at `path` goes into, also by being in a dir that
-    /// is moved into it, `None` if it goes into none
-    pub fn deleted_around(&self, path: &Path) -> Option<&Path> {
-        if self.deleted.is_empty() {
-            return None;
-        }
-        (self.carried(path).iter())
-            .find_map(|p| p.ancestors().skip(1).find_map(|d| self.deleted.get(d)))
-            .copied()
+    /// Whether anything is brought anywhere in a dir that is renamed or copied, see
+    /// [`Outcome::brought`]
+    pub fn brings_any(&self) -> bool {
+        !self.brings.is_empty()
     }
+
+    /// The dir around `path` that is renamed or copied there, so what it has is there too
+    pub fn brought_in(&self, path: &Path) -> Option<&Path> {
+        let around = || path.ancestors().skip(1);
+        let dir = around().find(|dir| self.brings.contains_key(dir))?;
+        // what is written in a dir that is there now goes in that one
+        let there = around().find(|p| p.is_dir());
+        match there.is_some_and(|there| there.starts_with(dir)) {
+            true => None,
+            false => self.brings.get_key_value(dir).map(|(dir, _)| *dir),
+        }
+    }
+
+    /// What is on disk that will be at `path`, as a dir around it is renamed or copied there with
+    /// it, unless the changes move or delete it (which a copy is made before)
+    pub fn brought(&self, path: &Path) -> Option<PathBuf> {
+        let dir = self.brought_in(path)?;
+        let (source, copied) = self.brings[dir];
+        let there = rebase(path, dir, source)?;
+        let goes = |p: &Path| self.deleted.contains(p) || self.renamed.contains_key(p);
+        let around = |there: &Path| {
+            (there.ancestors().skip(1))
+                .take_while(|p| *p != source)
+                .any(goes)
+        };
+        let stays = |there: &Path| copied || !(around(there) || self.frees(there));
+        (on_disk(&there) && stays(&there)).then_some(there)
+    }
+}
+
+/// Where a path written in a listing goes, see [`Outcome::way`]
+pub struct Way<'a> {
+    /// The dirs that take it along, in order
+    pub by: Vec<&'a Path>,
+    /// The deleted dir it is in at the end, if it is in one
+    pub deleted: Option<&'a Path>,
+    /// Where it is at the end
+    pub to: PathBuf,
+}
+
+/// The first of `actions` (see [`Diff::actions`]) that moves a dir into itself, by moving it
+/// into another that is moved into it, in any listing: `update` rejects it in the listing where
+/// one of them is written, but what was a copy into the other is a move once the entry it is of is
+/// deleted in another listing, where there is no entry to say it of
+pub fn moved_into_itself(actions: &[Action]) -> Option<&Action> {
+    let renamed: HashMap<&Path, &Path> = (actions.iter())
+        .filter_map(|action| match action {
+            Action::Rename(from, to) => Some((from.as_path(), to.as_path())),
+            _ => None,
+        })
+        .collect();
+    (actions.iter()).find(|action| {
+        let Action::Rename(from, to) = action else {
+            return false;
+        };
+        let mut at = to.as_path();
+        // each takes it along once at most
+        for _ in 0..renamed.len() {
+            let Some(dir) = at.ancestors().skip(1).find(|dir| renamed.contains_key(dir)) else {
+                return false;
+            };
+            if dir == from {
+                return from.is_dir();
+            }
+            at = renamed[dir];
+        }
+        false
+    })
 }
