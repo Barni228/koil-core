@@ -1341,11 +1341,42 @@ fn test_taken_in_a_dir_that_goes_there() {
     let (a, y) = (id(&koil, "a"), id(&koil, "y"));
     let entries = [with_id(a, "b/"), without_id("a/new"), with_id(y, "b/new")];
     assert_eq!(vec![(2, exists("b/new"))], check(&koil, &entries));
+    // also when one is a new dir that nothing says to make but what goes in it
+    let entries = [with_id(a, "b/"), without_id("a/d/new"), with_id(y, "b/d")];
+    assert_eq!(vec![(2, exists("b/d"))], check(&koil, &entries));
+    let mut there = koil.clone();
+    there
+        .update(&[with_id(a, "b/"), with_id(y, "b/d")])
+        .unwrap();
+    there.open("a").unwrap();
+    let mut entries = there.listing();
+    entries.push(without_id("d/new"));
+    let clash = errors(there.update(&entries).map(|_| there.clone()));
+    assert!(
+        matches!(clash.as_slice(), [(2, EntryErrorKind::AlreadyExists(_))]),
+        "{clash:?}"
+    );
     // or written in another listing, before the dir goes there
     koil.update(&[keep(&koil, "a/"), keep(&koil, "y"), without_id("b/x")])
         .unwrap();
     let entries = [with_id(a, "b/"), keep(&koil, "y")];
     assert_eq!(vec![(0, exists("b/x"))], check(&koil, &entries));
+}
+
+/// What is moved into the new dir made where a file was is not taken along by the file
+#[test]
+fn test_through_the_place_of_a_file() {
+    let (temp, mut koil) = koil_with(&["c/", "c/e/", "e"]);
+    let e = id(&koil, "e");
+    let entries = [with_id(id(&koil, "c"), "e/c/"), with_id(e, "c/e/b")];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    assert_eq!(
+        "e",
+        fs::read_to_string(temp.path().join("e/c/e/b")).unwrap()
+    );
+    koil.undo().unwrap();
+    assert_eq!(vec!["c/", "e"], names(&koil));
 }
 
 /// A dir moved into another in one listing, and the other into it, when it was a copy until its

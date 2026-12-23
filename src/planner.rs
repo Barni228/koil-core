@@ -88,8 +88,9 @@ fn plan(
 /// Else, one whose source is inside a path another one removes (like moving `a/x` to `a` while
 /// `a` is deleted, or renamed) goes out of that path first, so it can be removed: the deepest
 /// such source, so nothing else in the cycle is inside it
-/// Else, its first rename whose source nothing else in the cycle goes in: a cycle of renames
-/// (like swapping two names), or a file moved into the new dir made at its path
+/// Else, its first rename whose source something in the cycle takes the place of, and nothing
+/// goes in: a cycle of renames (like swapping two names), or a file moved into the new dir made
+/// at its path
 /// `None` for a cycle that can not be broken this way, which no diff makes
 fn break_at<'a>(cycle: &'a [Action], is_dir: &dyn Fn(&Path) -> bool) -> Option<(usize, &'a Path)> {
     // of these, the first action (the cycle's order is not)
@@ -123,7 +124,12 @@ fn break_at<'a>(cycle: &'a [Action], is_dir: &dyn Fn(&Path) -> bool) -> Option<(
         is_dir(from)
             && (cycle.iter().filter_map(Action::creates)).any(|p| p != from && p.starts_with(from))
     };
-    let mut renames = (0..cycle.len()).filter(|&i| source(i).is_some_and(|from| !goes_in(from)));
+    let spelling = Spelling::default();
+    let made: HashSet<_> = (cycle.iter().filter_map(Action::creates))
+        .map(|path| spelling.key(path))
+        .collect();
+    let mut renames = (0..cycle.len())
+        .filter(|&i| source(i).is_some_and(|p| made.contains(&spelling.key(p)) && !goes_in(p)));
     first(&mut renames).map(|i| (i, temp_next_to(cycle, i)))
 }
 
@@ -200,6 +206,8 @@ pub fn order(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<Acti
 /// removes the path it creates (which is taken until then), and the ones that create a new dir
 /// it creates something in, as [`plan_actions`] runs them first
 /// Only what each needs directly, so in a chain of renames, the first needs only the second
+/// A rename also needs a copy that would go into its own source without it: a dir renamed to `n`
+/// and copied to `n/x`, which is a copy of `n` into itself once it is renamed
 /// `is_dir` says whether a path that an action renames is a dir (see [`order`])
 pub fn needs(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<usize>> {
     let spelling = Spelling::default();
@@ -216,21 +224,47 @@ pub fn needs(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<usiz
         .filter_map(|(i, a)| Some((key(a.creates()?), i)))
         .filter(|(path, _)| !removed.contains_key(path) || files.contains(path))
         .collect();
-    (actions.iter().enumerate())
+    let mut needs: Vec<Vec<usize>> = (actions.iter().enumerate())
         .map(|(i, action)| {
             let Some(path) = action.creates().map(key) else {
                 return Vec::new();
             };
             let in_dirs = path.ancestors().skip(1).filter_map(|dir| created.get(dir));
-            let mut needs: Vec<usize> = (removed.get(&path).into_iter().chain(in_dirs))
+            (removed.get(&path).into_iter().chain(in_dirs))
                 .copied()
                 .filter(|&j| j != i)
-                .collect();
-            needs.sort_unstable();
-            needs.dedup();
-            needs
+                .collect()
         })
-        .collect()
+        .collect();
+    for (i, action) in actions.iter().enumerate() {
+        let Action::Copy(source, to) = action else {
+            continue;
+        };
+        let (source, to) = (key(source), key(to));
+        // where a rename puts something
+        let put = |j: usize| match &actions[j] {
+            Action::Rename(_, to) => Some(key(to)),
+            _ => None,
+        };
+        let inside = |path: &Path, dir: &Path| path != dir && path.starts_with(dir);
+        // its source goes to a dir around where the copy goes
+        if let Some(&j) = removed.get(&source)
+            && put(j).is_some_and(|dir| inside(&to, &dir))
+        {
+            needs[j].push(i);
+        }
+        // or the dir the copy goes in goes into its source
+        for &j in to.ancestors().skip(1).filter_map(|dir| removed.get(dir)) {
+            if put(j).is_some_and(|dir| inside(&dir, &source)) {
+                needs[j].push(i);
+            }
+        }
+    }
+    for needs in &mut needs {
+        needs.sort_unstable();
+        needs.dedup();
+    }
+    needs
 }
 
 /// A free path next to `from`, to temporarily move it out of the way

@@ -876,6 +876,16 @@ fn test_file_into_a_new_dir_at_its_path() {
     );
     // each needs the other
     assert_eq!(planner::needs(&moved, is_dir), [vec![1], vec![0]]);
+    // or into a copy that goes there
+    assert_eq!(
+        vec![
+            copy("D", ".f.koil0"),
+            rename("f", ".f.koil1"),
+            rename(".f.koil0", "f"),
+            rename(".f.koil1", "f/x")
+        ],
+        plan(&[copy("D", "f"), rename("f", "f/x")])
+    );
     // copied there, and moved away: the copy is of the file, not of the new dir
     assert_eq!(
         vec![
@@ -1266,6 +1276,16 @@ fn test_needs_swap() {
     // each frees the path the other one takes
     let needs = needs(&[rename("A", "B"), rename("B", "A")]);
     assert_eq!(needs, [vec![1], vec![0]]);
+}
+
+#[test]
+fn test_needs_a_copy_that_would_go_into_itself() {
+    // `A` renamed and copied into its new name, as the copy of `N` can not go to `N/A` after
+    let needs = needs(&[rename("A", "N"), copy("A", "N/A"), copy("A", "B")]);
+    assert_eq!(needs, [vec![1], vec![0], vec![]]);
+    // `B` copied into `A`, which goes into `B`
+    let needs = self::needs(&[rename("A", "B/A"), copy("B", "A/B")]);
+    assert_eq!(needs, [vec![1], vec![]]);
 }
 
 #[test]

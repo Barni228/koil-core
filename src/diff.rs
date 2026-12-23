@@ -683,9 +683,10 @@ pub struct Way<'a> {
 /// one of them is written, but what was a copy into the other is a move once the entry it is of is
 /// deleted in another listing, where there is no entry to say it of
 pub fn moved_into_itself(actions: &[Action]) -> Option<&Action> {
+    // a file takes nothing along: what goes in it goes in the new dir made at its path
     let renamed: HashMap<&Path, &Path> = (actions.iter())
         .filter_map(|action| match action {
-            Action::Rename(from, to) => Some((from.as_path(), to.as_path())),
+            Action::Rename(from, to) if from.is_dir() => Some((from.as_path(), to.as_path())),
             _ => None,
         })
         .collect();
@@ -700,7 +701,7 @@ pub fn moved_into_itself(actions: &[Action]) -> Option<&Action> {
                 return false;
             };
             if dir == from {
-                return from.is_dir();
+                return true;
             }
             at = renamed[dir];
         }

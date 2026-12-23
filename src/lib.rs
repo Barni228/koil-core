@@ -2044,13 +2044,16 @@ impl Koil {
             .collect();
         let afters = (self.diff.with_id.values())
             .flat_map(|(before, afters)| afters.iter().filter(move |p| *p != before));
+        let missing = self.diff.missing_parents();
         let mut made: Vec<&Path> = (self.diff.without_id.keys())
             .chain(afters)
+            .chain(&missing)
             .map(PathBuf::as_path)
             .collect();
         made.sort_unstable();
         // `mkdir -p` does nothing to a dir that is already there
-        let new_dir = |path: &Path| self.diff.without_id.get(path) == Some(&true);
+        let new_dir =
+            |path: &Path| self.diff.without_id.get(path) == Some(&true) || missing.contains(path);
         let shown = |path: &Path| self.relative(path).unwrap_or_else(|| with_slashes(path));
         let mut ends: HashMap<PathBuf, &Path> = HashMap::new();
         let mut errors = Vec::new();
@@ -2062,12 +2065,21 @@ impl Koil {
                     .into_iter()
                     .flatten()
                     .find_map(|p| entries.get(p).copied())
+                    // or what makes the new dir, as it goes in it
+                    .or_else(|| {
+                        let makes = |p: &Path| {
+                            p.starts_with(path) || other.is_some_and(|o| p.starts_with(o))
+                        };
+                        let inside = written.iter().find(|(_, p, _)| makes(p));
+                        inside.map(|(i, ..)| *i)
+                    })
             };
             let is_file = |dir: &&Path| outcome.brought(dir).is_some_and(|there| !there.is_dir());
             let kind = if let Some(file) = path.ancestors().skip(1).find(is_file) {
                 Some((None, EntryErrorKind::NotADirectory(shown(file))))
             } else if let Some(there) = outcome.brought(path) {
-                (!(new_dir(path) && there.is_dir()))
+                // a file where a dir is missing is said of what goes in it
+                (!(new_dir(path) && there.is_dir() || missing.contains(path)))
                     .then(|| (None, EntryErrorKind::AlreadyExists(shown(path))))
             } else {
                 let way = outcome.way(path);
