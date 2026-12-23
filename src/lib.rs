@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 
-use crate::apply::{Blocked, ForGood, Undo, inside, same_file};
+use crate::apply::{Blocked, ForGood, Undo, inside, same_entry};
 use crate::diff::{Diff, Outcome};
 use crate::drives::{drive_name, is_drive_root, is_drives};
 use crate::error::io_error;
@@ -1820,6 +1820,7 @@ impl Koil {
 
         let view = self.view();
         let ids = &self.ids;
+        let was_renamed = self.diff.renamed_and_copied();
 
         // clear the diff for the current listing, since it is outdated
         self.diff.with_id.retain(|&index, (before, afters)| {
@@ -1904,6 +1905,8 @@ impl Koil {
             }
         }
 
+        let changed = written.iter().filter_map(|(_, _, index)| *index);
+        (self.diff).renamed_last(changed.collect::<BTreeSet<_>>(), &was_renamed);
         let outcome = self.diff.outcome();
         let mut warnings = Vec::new();
         for (i, path, index) in written {
@@ -1979,7 +1982,7 @@ impl Koil {
         // a rename that only changes the case, on a filesystem that ignores case
         let renamed = index.is_some_and(|index| {
             let before = &self.ids[index];
-            before == path || same_file(before, path).unwrap_or(false)
+            before == path || same_entry(before, path).unwrap_or(false)
         });
         !(renamed || outcome.frees(path) || new_dir && path.is_dir())
     }

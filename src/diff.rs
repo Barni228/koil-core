@@ -1,4 +1,4 @@
-use crate::apply::{FileId, Undo, file_id};
+use crate::apply::{FileId, Undo, file_id, same_entry};
 use crate::serde_path::Repr;
 use crate::{Action, on_disk, planner, rebase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -89,6 +89,47 @@ impl Diff {
         if !afters.contains(&after_path) {
             afters.push(after_path);
         }
+    }
+
+    /// Has the path that each ID in `indexes` is renamed to last, if it has several and does not
+    /// stay, as [`Diff::actions`] and the rest take the last one for it, and the others for
+    /// copies: the path that is the one it had in another case, on a filesystem that ignores
+    /// it, as nothing can be copied there; else the one in `was`, which it was renamed to
+    /// before, or it would change with each update that lists its paths in another order
+    /// (what changes inside a dir goes with the rename, not the copies)
+    pub fn renamed_last(
+        &mut self,
+        indexes: impl IntoIterator<Item = usize>,
+        was: &HashMap<usize, PathBuf>,
+    ) {
+        for index in indexes {
+            let Some((before, afters)) = self.with_id.get_mut(&index) else {
+                continue;
+            };
+            if afters.len() < 2 || afters.contains(before) {
+                continue;
+            }
+            let itself = afters
+                .iter()
+                .position(|a| on_disk(a) && same_entry(before, a).unwrap_or(false));
+            let was = || {
+                let was = was.get(&index)?;
+                afters.iter().position(|a| a == was)
+            };
+            if let Some(i) = itself.or_else(was) {
+                let to = afters.remove(i);
+                afters.push(to);
+            }
+        }
+    }
+
+    /// Where the IDs that have several paths, and not the one they had, are renamed to (see
+    /// [`Diff::renamed_last`])
+    pub fn renamed_and_copied(&self) -> HashMap<usize, PathBuf> {
+        (self.with_id.iter())
+            .filter(|(_, (before, afters))| afters.len() > 1 && !afters.contains(before))
+            .filter_map(|(&index, (_, afters))| Some((index, afters.last()?.clone())))
+            .collect()
     }
 
     /// Whether this diff changes nothing: every ID is only at the path it had (or not in it at
@@ -369,7 +410,7 @@ impl Diff {
                 after.swap_remove(i);
             // if the original name no longer exists, then there was a rename
             } else {
-                // the last one, which `sync` relies on (see `keep_on_disk`)
+                // the last one, see `renamed_last`
                 let renamed_to = after.pop().unwrap();
                 actions.push(Action::Rename(before.clone(), renamed_to));
             }
@@ -540,8 +581,13 @@ impl Outcome<'_> {
             }
             by_file
         });
+        // not another name (a hard link) of the file, which stays
         (by_file.get(&file).into_iter().flatten())
-            .any(|(_, afters)| !afters.iter().any(|a| a == path))
+            .filter(|(before, _)| same_entry(before, path).unwrap_or(false))
+            .any(|(before, afters)| {
+                // it stays there under its own name, or under this one
+                !afters.iter().any(|a| a == path || a == before)
+            })
     }
 
     /// Where the rename of `path` takes it, `None` if it is not renamed

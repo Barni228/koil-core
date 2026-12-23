@@ -917,6 +917,113 @@ fn test_already_exists_ignoring_case() {
     koil.update(&entries).unwrap();
 }
 
+/// The changes of `koil`, with names in its open dir
+fn changes(koil: &Koil) -> Vec<String> {
+    (koil.changes().iter())
+        .map(|c| (c.action).message(|p| koil.relative(p).unwrap().display().to_string()))
+        .collect()
+}
+
+/// A temp dir with `files` (dirs end with `/`), and Koil with it open
+fn koil_with(files: &[&str]) -> (tempfile::TempDir, Koil) {
+    let temp = tempfile::tempdir().unwrap();
+    for file in files {
+        match file.strip_suffix('/') {
+            Some(dir) => fs::create_dir_all(temp.path().join(dir)).unwrap(),
+            None => fs::write(temp.path().join(file), file).unwrap(),
+        }
+    }
+    let mut koil = Koil::default();
+    koil.open(temp.path()).unwrap();
+    (temp, koil)
+}
+
+/// Whether names that only differ in case are one in `koil`'s open dir, where it has `a`
+fn ignores_case(koil: &Koil) -> bool {
+    koil.current_dir().join("A").exists()
+}
+
+#[test]
+fn test_case_changed_and_copied() {
+    // `a` in another case is `a` itself, so the other path is the copy, whichever is last
+    let (_temp, mut koil) = koil_with(&["a", "b"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    let (a, b) = (id(&koil, "a"), keep(&koil, "b"));
+    for names in [["A", "c"], ["c", "A"]] {
+        let entries = [with_id(a, names[0]), with_id(a, names[1]), b.clone()];
+        koil.update(&entries).unwrap();
+        assert_eq!(vec!["copy a -> c", "move a -> A"], changes(&koil));
+        assert_eq!(None, koil.copied_from(&koil.current_dir().join("A")));
+    }
+    koil.apply().unwrap();
+    assert_eq!(vec!["A", "b", "c"], names(&koil));
+    koil.undo().unwrap();
+    assert_eq!(vec!["a", "b"], names(&koil));
+}
+
+#[test]
+fn test_case_taken_by_one_that_is_copied() {
+    // `D` stays where it is, so nothing can be renamed to `d`
+    let (_temp, mut koil) = koil_with(&["a", "D"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    let entries = [
+        with_id(id(&koil, "a"), "d"),
+        keep(&koil, "D"),
+        with_id(id(&koil, "D"), "e"),
+    ];
+    assert_eq!(
+        vec![(0, EntryErrorKind::AlreadyExists("d".into()))],
+        errors(koil.update(&entries).map(|_| koil.clone()))
+    );
+}
+
+#[test]
+fn test_same_rename_after_each_update() {
+    // the listing sorts what is written, but what the entry is renamed to stays the same
+    let (_temp, mut koil) = koil_with(&["a/", "b"]);
+    let a = id(&koil, "a");
+    let entries = [with_id(a, "y/"), with_id(a, "x/"), keep(&koil, "b")];
+    koil.update(&entries).unwrap();
+    let first = vec!["copy a -> y", "move a -> x"];
+    assert_eq!(first, changes(&koil));
+    for _ in 0..2 {
+        koil.update(&koil.listing()).unwrap();
+        assert_eq!(first, changes(&koil));
+    }
+    // until that name is gone
+    koil.update(&[with_id(a, "y/"), with_id(a, "z/"), keep(&koil, "b")])
+        .unwrap();
+    assert_eq!(vec!["copy a -> y", "move a -> z"], changes(&koil));
+}
+
+/// Two names of one file (hard links) are two entries: neither can be renamed to the other's,
+/// which would leave both, nor is the other's free once one is renamed
+#[test]
+fn test_hard_links_are_not_one_entry() {
+    let (temp, mut koil) = koil_with(&["a", "x", "dir/"]);
+    fs::hard_link(temp.path().join("a"), temp.path().join("dir/b")).unwrap();
+    let exists = EntryErrorKind::AlreadyExists("dir/b".into());
+    let (a, x, dir) = (id(&koil, "a"), id(&koil, "x"), keep(&koil, "dir/"));
+    let onto = [with_id(a, "dir/b"), keep(&koil, "x"), dir.clone()];
+    assert_eq!(
+        vec![(0, exists.clone())],
+        errors(koil.update(&onto).map(|_| koil.clone()))
+    );
+    let where_it_is = [with_id(a, "c"), with_id(x, "dir/b"), dir];
+    assert_eq!(
+        vec![(1, exists)],
+        errors(koil.update(&where_it_is).map(|_| koil.clone()))
+    );
+    // nor by a step of its own
+    let root = koil.current_dir().to_path_buf();
+    let error = Action::Rename(root.join("a"), root.join("dir/b")).run();
+    assert_eq!(io::ErrorKind::AlreadyExists, error.unwrap_err().kind());
+}
+
 #[test]
 fn test_into_itself() {
     let into_itself = |name: &str| EntryErrorKind::IntoItself(name.into());

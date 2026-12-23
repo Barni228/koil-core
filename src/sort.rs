@@ -234,26 +234,8 @@ pub fn disk_size(_path: &Path, meta: &fs::Metadata) -> Option<u64> {
 
 #[cfg(windows)]
 pub fn disk_size(path: &Path, _meta: &fs::Metadata) -> Option<u64> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
-    };
-    let file = crate::apply::open_itself(path).ok()?;
-    // SAFETY: all zeros is a valid `FILE_STANDARD_INFO` (numbers, and `false`)
-    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle is open while `file` is, and `info` is as big as the size given
-    let read = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileStandardInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_STANDARD_INFO>() as u32,
-        )
-    };
-    match read {
-        0 => None,
-        _ => u64::try_from(info.AllocationSize).ok(),
-    }
+    let info = crate::apply::standard_info(path).ok()?;
+    u64::try_from(info.AllocationSize).ok()
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -493,7 +493,7 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
     let renamed = retry(
         || {
             // on case insensitive filesystems `a -> A` sees `A` as taken, but it is `a` itself
-            if on_disk(dst) && !same_file(src, dst)? {
+            if on_disk(dst) && !same_entry(src, dst)? {
                 return Err(already_exists(dst));
             }
             fs::rename(src, dst)
@@ -678,6 +678,79 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     Ok(file_id(a)? == file_id(b)?)
+}
+
+/// Whether `a` and `b` are one entry of a dir, written in two ways, as on a filesystem that
+/// ignores case: the same file (see [`same_file`]), but not two names of it (hard links), which
+/// a rename of one to the other would leave as they are
+pub(crate) fn same_entry(a: &Path, b: &Path) -> io::Result<bool> {
+    if !same_file(a, b)? {
+        return Ok(false);
+    }
+    if a == b || !has_other_names(a)? {
+        return Ok(true);
+    }
+    let dir = |path: &Path| match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let (dir_a, dir_b) = (dir(a), dir(b));
+    if !same_file(&dir_a, &dir_b)? {
+        return Ok(false);
+    }
+    // two names, if the dir has both of them as they are written
+    let mut found = 0;
+    for item in fs::read_dir(dir_a)? {
+        let name = item?.file_name();
+        found += usize::from([a, b].iter().any(|p| p.file_name() == Some(&name)));
+    }
+    Ok(found < 2)
+}
+
+/// Whether the file at `path` has other names (hard links), which a dir can not have
+#[cfg(unix)]
+fn has_other_names(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata()?;
+    Ok(!meta.is_dir() && meta.nlink() > 1)
+}
+
+#[cfg(windows)]
+fn has_other_names(path: &Path) -> io::Result<bool> {
+    Ok(standard_info(path)?.NumberOfLinks > 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn has_other_names(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// What Windows keeps with what is at `path` (the link itself, for a link) that the metadata of
+/// a directory walk does not have: the space it takes, and how many names it has
+#[cfg(windows)]
+pub(crate) fn standard_info(
+    path: &Path,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::FILE_STANDARD_INFO> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+    let file = open_itself(path)?;
+    // SAFETY: all zeros is a valid `FILE_STANDARD_INFO` (numbers, and `false`)
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open while `file` is, and `info` is as big as the size given
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    match read {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(info),
+    }
 }
 
 /// What tells what is at a path apart from any other file while it is there, see [`file_id`]
