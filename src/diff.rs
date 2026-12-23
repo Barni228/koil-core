@@ -3,7 +3,8 @@ use crate::serde_path::Repr;
 use crate::{Action, on_disk, planner, rebase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 /// The path an ID had before, and the paths it has after
@@ -100,6 +101,10 @@ impl Diff {
     /// them (see [`crate::Koil::discard_only`]): what they create or copy is not made, and what
     /// they delete or rename stays where it is
     pub fn without(&mut self, changes: &[Action]) {
+        // the ID that is at each path, as there can be thousands of changes
+        let ids: HashMap<PathBuf, usize> = (self.with_id.iter())
+            .map(|(&index, (before, _))| (before.clone(), index))
+            .collect();
         for change in changes {
             match change {
                 Action::CreateFile(path) | Action::CreateDir(path) => {
@@ -107,16 +112,18 @@ impl Diff {
                     self.without_id.remove(path);
                 }
                 Action::DeleteFile(path) | Action::DeleteDir(path) => {
-                    self.with_id.retain(|_, (before, _)| before != path);
+                    if let Some(index) = ids.get(path) {
+                        self.with_id.remove(index);
+                    }
                 }
-                Action::Copy(from, to) => {
-                    self.drop_copy(from, to);
-                }
-                Action::Rename(from, to) => {
-                    let renamed = (self.with_id.values_mut()).find(|(before, _)| before == from);
-                    if let Some((_, afters)) = renamed {
+                Action::Copy(from, to) | Action::Rename(from, to) => {
+                    let copied = ids.get(from).and_then(|i| self.with_id.get_mut(i));
+                    if let Some((_, afters)) = copied {
                         afters.retain(|p| p != to);
-                        afters.push(from.clone());
+                        // not moved, so it stays where it is
+                        if matches!(change, Action::Rename(..)) {
+                            afters.push(from.clone());
+                        }
                     }
                 }
             }
@@ -125,31 +132,37 @@ impl Diff {
     }
 
     /// What is left of this diff once `steps` ran, what [`planner::plan_actions`] made of some
-    /// of its actions, in the order they ran (see [`crate::Koil::apply_only`]): what they made
-    /// is not new anymore, what they deleted is gone with what was inside it, and the rest
-    /// follows what they moved: an ID's path, and a path written inside a renamed dir, which
-    /// goes with it (see [`Outcome::carried`]), but not one written where the dir was, which
-    /// the rename freed for it
-    pub fn after_steps(&mut self, steps: &[Action]) {
+    /// of its actions, in the order they ran (see [`crate::Koil::apply_only`]), each with
+    /// whether it moved or deleted a dir: what they made is not new anymore, what they deleted
+    /// is gone with what was inside it, and the rest follows what they moved: an ID's path, and
+    /// a path written inside a renamed dir, which goes with it (see [`Outcome::carried`]), but
+    /// not one written where the dir was, which the rename freed for it, nor one written inside
+    /// a file, which has nothing inside: it goes in the new dir made there
+    pub fn after_steps<'a>(&mut self, steps: impl IntoIterator<Item = (&'a Action, bool)>) {
+        let mut paths = Paths::of(self);
         // the temp paths copies were made at first, by the IDs they copy, to go where they go
         let mut temps: HashMap<&Path, usize> = HashMap::new();
-        for step in steps {
+        for (step, is_dir) in steps {
             match step {
                 Action::CreateFile(path) | Action::CreateDir(path) => {
                     self.without_id.remove(path);
+                    paths.remove(path, At::New);
                 }
-                Action::DeleteFile(path) | Action::DeleteDir(path) => self.deleted(path),
+                Action::DeleteFile(path) | Action::DeleteDir(path) => {
+                    self.deleted(path, is_dir, &mut paths);
+                }
                 Action::Copy(from, to) => {
-                    if let Some(index) = self.drop_copy(from, to) {
+                    if let Some(index) = paths.id_at(from)
+                        && !self.drop_after(index, to, &mut paths)
+                    {
                         temps.insert(to, index);
                     }
                 }
                 Action::Rename(from, to) => match temps.remove(from.as_path()) {
                     Some(index) => {
-                        let copied = self.with_id.get_mut(&index).map(|(_, a)| a);
-                        copied.into_iter().for_each(|a| a.retain(|p| p != to));
+                        self.drop_after(index, to, &mut paths);
                     }
-                    None => self.follow(from, to),
+                    None => self.follow(from, to, is_dir, &mut paths),
                 },
             }
         }
@@ -157,17 +170,19 @@ impl Diff {
     }
 
     /// What is left of this diff once the undo `steps` ran, in the order they ran (see
-    /// [`crate::Koil::unapply`], when one fails): as [`Diff::after_steps`] has it, what they
-    /// trashed is gone with what was inside it, and the rest follows what they moved; a path
-    /// they restored is not new anymore
-    pub fn after_undo(&mut self, steps: &[Undo]) {
-        for step in steps {
+    /// [`crate::Koil::unapply`], when one fails), each with whether it moved or trashed a dir:
+    /// as [`Diff::after_steps`] has it, what they trashed is gone with what was inside it, and
+    /// the rest follows what they moved; a path they restored is not new anymore
+    pub fn after_undo<'a>(&mut self, steps: impl IntoIterator<Item = (&'a Undo, bool)>) {
+        let mut paths = Paths::of(self);
+        for (step, is_dir) in steps {
             match step {
-                Undo::Trash(path) => self.deleted(path),
+                Undo::Trash(path) => self.deleted(path, is_dir, &mut paths),
                 Undo::Restore(trashed) => {
                     self.without_id.remove(&trashed.original);
+                    paths.remove(&trashed.original, At::New);
                 }
-                Undo::Rename(from, to) => self.follow(from, to),
+                Undo::Rename(from, to) => self.follow(from, to, is_dir, &mut paths),
                 // never runs: what it brings back was deleted for good
                 Undo::Lost(_) => {}
             }
@@ -175,48 +190,82 @@ impl Diff {
         self.with_id.retain(|_, change| !unchanged(change));
     }
 
-    /// Takes the copy of `from` at `to` out, and gives the ID copied, if `to` is not one of
-    /// its paths: a temp path the copy goes to first
-    fn drop_copy(&mut self, from: &Path, to: &Path) -> Option<usize> {
-        let (&index, (_, afters)) = (self.with_id.iter_mut()).find(|(_, (b, _))| b == from)?;
-        let len = afters.len();
-        afters.retain(|p| p != to);
-        (afters.len() == len).then_some(index)
-    }
-
-    /// What is left once `path` is deleted: what was inside it went to the trash with it, and a
-    /// path written inside it would make a new dir there, so what is put there is left where it
-    /// is (as the trash has what applying it all would put there)
-    fn deleted(&mut self, path: &Path) {
-        let outside = |p: &PathBuf| p == path || !p.starts_with(path);
-        self.with_id.retain(|_, (before, afters)| {
-            let had = afters.len();
-            afters.retain(outside);
-            !before.starts_with(path) && (afters.len() == had || !afters.is_empty())
-        });
-        self.without_id.retain(|p, _| outside(p));
-    }
-
-    /// What is left once `from` is renamed to `to`: an ID that was at it, or inside it, is
-    /// where it went, and so is a path written inside it
-    fn follow(&mut self, from: &Path, to: &Path) {
-        let inside = |path: &mut PathBuf| {
-            if path != from
-                && let Some(new) = rebase(path, from, to)
-            {
-                *path = new;
-            }
+    /// Takes `after` out of the paths the ID at `index` has after, and says whether it was one
+    /// (else a copy went to a temp path first)
+    fn drop_after(&mut self, index: usize, after: &Path, paths: &mut Paths) -> bool {
+        let Some((_, afters)) = self.with_id.get_mut(&index) else {
+            return false;
         };
-        for (before, afters) in self.with_id.values_mut() {
-            if let Some(new) = rebase(before, from, to) {
-                *before = new;
+        let had = afters.len();
+        afters.retain(|p| p != after);
+        paths.remove(after, At::After(index));
+        afters.len() != had
+    }
+
+    /// What is left once `path` is deleted: what was inside it (if `is_dir`) went to the trash
+    /// with it, and a path written inside it would make a new dir there, so what is put there is
+    /// left where it is (as the trash has what applying it all would put there)
+    fn deleted(&mut self, path: &Path, is_dir: bool, paths: &mut Paths) {
+        for (at, what) in paths.take(path, is_dir) {
+            match what {
+                At::Before(index) => {
+                    // with where it goes
+                    for after in self.with_id.remove(&index).into_iter().flat_map(|c| c.1) {
+                        paths.remove(&after, At::After(index));
+                    }
+                }
+                // what is put at the path itself is still to be made
+                _ if at == path => {
+                    let gone = matches!(what, At::After(i) if !self.with_id.contains_key(&i));
+                    if !gone {
+                        paths.add(at, what);
+                    }
+                }
+                At::After(index) => {
+                    self.drop_after(index, &at, paths);
+                    let left = self.with_id.get(&index);
+                    if left.is_some_and(|(_, afters)| afters.is_empty())
+                        && let Some((before, _)) = self.with_id.remove(&index)
+                    {
+                        paths.remove(&before, At::Before(index));
+                    }
+                }
+                At::New => {
+                    self.without_id.remove(&at);
+                }
             }
-            afters.iter_mut().for_each(inside);
         }
-        let created = std::mem::take(&mut self.without_id);
-        for (mut path, is_dir) in created {
-            inside(&mut path);
-            self.without_id.insert(path, is_dir);
+    }
+
+    /// What is left once `from` is renamed to `to`: an ID that was at it, or inside it (if
+    /// `is_dir`), is where it went, and so is a path written inside it
+    fn follow(&mut self, from: &Path, to: &Path, is_dir: bool, paths: &mut Paths) {
+        for (at, what) in paths.take(from, is_dir) {
+            // what is put at the path itself goes where it was
+            if at == from && !matches!(what, At::Before(_)) {
+                paths.add(at, what);
+                continue;
+            }
+            let new = rebase(&at, from, to).unwrap();
+            match what {
+                At::Before(index) => {
+                    if let Some((before, _)) = self.with_id.get_mut(&index) {
+                        *before = new.clone();
+                    }
+                }
+                At::After(index) => {
+                    let afters = self.with_id.get_mut(&index).map(|(_, afters)| afters);
+                    for after in afters.into_iter().flatten().filter(|p| **p == at) {
+                        *after = new.clone();
+                    }
+                }
+                At::New => {
+                    if let Some(is_dir) = self.without_id.remove(&at) {
+                        self.without_id.insert(new.clone(), is_dir);
+                    }
+                }
+            }
+            paths.add(new, what);
         }
     }
 
@@ -332,6 +381,80 @@ impl Diff {
         }
 
         actions
+    }
+}
+
+/// The paths of a [`Diff`], each with what it has there, in order, so what is inside a dir comes
+/// right after it: what a step changes is found without going through all of them, as thousands
+/// can run (applying 8,000 renames took 16 s, nearly all of it in that)
+struct Paths(BTreeMap<PathBuf, Vec<At>>);
+
+/// What a [`Diff`] has at a path
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// It is where the ID at this index was before
+    Before(usize),
+    /// It is one of the paths that ID has after
+    After(usize),
+    /// It is a new path, without an ID
+    New,
+}
+
+impl Paths {
+    fn of(diff: &Diff) -> Paths {
+        let mut paths = Paths(BTreeMap::new());
+        for (&index, (before, afters)) in &diff.with_id {
+            paths.add(before.clone(), At::Before(index));
+            for after in afters {
+                paths.add(after.clone(), At::After(index));
+            }
+        }
+        for path in diff.without_id.keys() {
+            paths.add(path.clone(), At::New);
+        }
+        paths
+    }
+
+    fn add(&mut self, path: PathBuf, what: At) {
+        self.0.entry(path).or_default().push(what);
+    }
+
+    fn remove(&mut self, path: &Path, what: At) {
+        if let Some(there) = self.0.get_mut(path) {
+            there.retain(|&w| w != what);
+            if there.is_empty() {
+                self.0.remove(path);
+            }
+        }
+    }
+
+    /// The index of the ID that was at `path` before
+    fn id_at(&self, path: &Path) -> Option<usize> {
+        self.0.get(path)?.iter().find_map(|what| match what {
+            At::Before(index) => Some(*index),
+            _ => None,
+        })
+    }
+
+    /// Takes out what is at `path`, and inside it if it `is_dir`
+    fn take(&mut self, path: &Path, is_dir: bool) -> Vec<(PathBuf, At)> {
+        let from_it = (Bound::Included(path), Bound::Unbounded);
+        let there: Vec<PathBuf> = (self.0.range::<Path, _>(from_it))
+            .take_while(|(p, _)| {
+                if is_dir {
+                    p.starts_with(path)
+                } else {
+                    *p == path
+                }
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        (there.into_iter())
+            .flat_map(|p| {
+                let what = self.0.remove(&p).unwrap_or_default();
+                what.into_iter().map(move |what| (p.clone(), what))
+            })
+            .collect()
     }
 }
 

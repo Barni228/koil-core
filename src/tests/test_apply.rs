@@ -1234,6 +1234,49 @@ fn test_apply_only_deleted_dir() {
 }
 
 #[test]
+fn test_apply_only_file_replaced_by_a_dir() {
+    // what goes in a new dir made where a file was is not inside the file, so it stays pending
+    // where it is when only the file is deleted, or renamed
+    let listing = |new_name: Option<&str>| {
+        let new_name = new_name.map(str::to_string);
+        move |koil: &Koil| {
+            let mut entries = vec![
+                with_id(id(koil, "a"), "b/a"),
+                keep(koil, "dir/"),
+                without_id("b/new/"),
+            ];
+            entries.extend((new_name.iter()).map(|name| with_id(id(koil, "b"), name)));
+            entries
+        }
+    };
+    let left = [add_dir("b"), rename("a", "b/a"), add_dir("b/new")];
+    check_apply_only(
+        listing(None),
+        |a| matches!(a, Action::DeleteFile(_)),
+        &[[("a", Some("a"))].as_slice(), &DIR].concat(),
+        &left,
+    );
+    check_apply_only(
+        listing(Some("c")),
+        |a| matches!(a, Action::Rename(_, to) if to.ends_with("c")),
+        &[[("a", Some("a")), ("c", Some("b"))].as_slice(), &DIR].concat(),
+        &left,
+    );
+    // and all of it is applied, with nothing left: `b` goes in the dir made at its path
+    check_apply_only(
+        listing(Some("b/b")),
+        |_| true,
+        &[
+            [("b", None), ("b/a", Some("a")), ("b/b", Some("b"))].as_slice(),
+            &[("b/new", None)],
+            &DIR,
+        ]
+        .concat(),
+        &[],
+    );
+}
+
+#[test]
 fn test_apply_only_keeps_what_failed() {
     // the create fails, as `new` appeared, but it stays, with what did not run after it
     let temp = test_temp_dir();

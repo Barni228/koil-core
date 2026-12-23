@@ -1136,7 +1136,7 @@ impl Koil {
             self.diff = pending.0;
         } else {
             let mut left = std::mem::take(&mut self.diff);
-            left.after_undo(&ran);
+            left.after_undo(ran.iter().map(|(step, was_dir)| (step, *was_dir)));
             // what is gone from disk can not change anymore
             left.with_id.retain(|_, (before, _)| on_disk(before));
             self.rekey(left);
@@ -1307,13 +1307,10 @@ impl Koil {
     fn run_keeping(&mut self, steps: &[Action], for_good: &ForGood) -> Result<Report, KoilError> {
         // before anything runs, or changes
         can_delete(steps, for_good)?;
-        let result = self.run(steps, for_good);
-        let ran = match &result {
-            Err(KoilError::ApplyFailed { done, .. }) => *done,
-            _ => steps.len(),
-        };
+        let (were_dirs, result) = self.run(steps, for_good);
         let mut left = std::mem::take(&mut self.diff);
-        left.after_steps(&steps[..ran]);
+        // only those that ran
+        left.after_steps(steps.iter().zip(were_dirs));
         // what is gone from disk can not change anymore
         left.with_id.retain(|_, (before, _)| on_disk(before));
         self.rekey(left);
@@ -1346,7 +1343,7 @@ impl Koil {
         let for_good = ForGood::only(&[]);
         // before anything runs, or the changes are forgotten
         can_delete(actions, &for_good)?;
-        let result = self.run(actions, &for_good);
+        let (_, result) = self.run(actions, &for_good);
         // even if some action failed, others changed the filesystem
         let refreshed = self.refresh();
         result?;
@@ -1360,11 +1357,19 @@ impl Koil {
     /// A delete where there is no trash deletes for good what `for_good` allows (see
     /// [`can_delete`] for what it does not)
     /// If one fails, the rest are not run, and the ones that ran can still be undone
-    fn run(&mut self, actions: &[Action], for_good: &ForGood) -> Result<(), KoilError> {
+    /// Gives whether each that ran moved or deleted a dir, and how it ended
+    fn run(
+        &mut self,
+        actions: &[Action],
+        for_good: &ForGood,
+    ) -> (Vec<bool>, Result<(), KoilError>) {
+        let mut were_dirs = Vec::with_capacity(actions.len());
         let mut steps = Vec::new();
         let mut result = Ok(());
         let mut removed = HashSet::new();
         for (i, action) in actions.iter().enumerate() {
+            // before it is gone from there
+            let was_dir = action.removes().is_some_and(Path::is_dir);
             let ran = match action.deletes_for_good() {
                 Some(path) if for_good.allows(path) => {
                     apply::delete_for_good(path).map(|()| Some(Undo::Lost(path.to_path_buf())))
@@ -1374,6 +1379,7 @@ impl Koil {
             match ran {
                 Ok(step) => {
                     steps.extend(step);
+                    were_dirs.push(was_dir);
                     removed.extend(action.removes().map(Path::to_path_buf));
                 }
                 Err(source) => {
@@ -1391,7 +1397,7 @@ impl Koil {
         // undo runs the steps backwards
         steps.reverse();
         self.push_undo(steps);
-        result
+        (were_dirs, result)
     }
 
     /// Run undo steps of the applies of [`Koil::history`]: `order` has the index of each
@@ -1399,14 +1405,14 @@ impl Koil {
     /// with the indexes of its steps to run, in order. Each step is taken out of its apply
     /// once it ran, and an apply out of the history once it has none left, if
     /// [`apply::check`] says they can all run (else nothing runs:
-    /// [`KoilError::UndoBlocked`]). Gives the steps that ran, and how it ended: if a step
-    /// failed, the ones after it did not run, and stay in their applies, so they can be
+    /// [`KoilError::UndoBlocked`]). Gives the steps that ran, each with whether it moved or
+    /// trashed a dir, and how it ended: if a step failed, the ones after it did not run, and stay in their applies, so they can be
     /// undone later
     fn revert(
         &mut self,
         order: &[(usize, Vec<usize>)],
         for_good: &ForGood,
-    ) -> Result<(Vec<Undo>, Result<(), KoilError>), KoilError> {
+    ) -> Result<Reverted, KoilError> {
         let steps =
             || (order.iter()).flat_map(|(i, steps)| steps.iter().map(|&k| &self.undo[*i].steps[k]));
         let total = steps().count();
@@ -1424,8 +1430,11 @@ impl Koil {
             let mut done = vec![false; steps.len()];
             for &k in picked {
                 let step = &steps[k];
+                let mut was_dir = false;
                 if let Undo::Trash(path) | Undo::Rename(path, _) = step {
                     removed.insert(path.clone());
+                    // before it is gone from there
+                    was_dir = path.is_dir();
                 }
                 let undone = match step.deletes_for_good() {
                     Some(path) if for_good.allows(path) => apply::delete_for_good(path),
@@ -1441,7 +1450,7 @@ impl Koil {
                     break;
                 }
                 done[k] = true;
-                ran.push(step.clone());
+                ran.push((step.clone(), was_dir));
             }
             // the apply keeps the steps that did not run
             let left: Vec<Undo> = (steps.into_iter().zip(done))
@@ -2018,6 +2027,10 @@ enum Place<'a> {
     /// Words to find in a dir
     Find(&'a Path, &'a str),
 }
+
+/// What [`Koil::revert`] did: the steps that ran, each with whether it moved or trashed a dir,
+/// and how it ended
+type Reverted = (Vec<(Undo, bool)>, Result<(), KoilError>);
 
 fn to_id(index: usize) -> Id {
     Id(index as u64)
