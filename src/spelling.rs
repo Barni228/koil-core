@@ -3,7 +3,6 @@
 //! or as two (macOS). What is on disk tells itself (see [`crate::apply::same_entry`]), and this
 //! tells for paths that are not there yet, or not anymore
 
-use crate::on_disk;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -72,13 +71,13 @@ impl Spelling {
     }
 
     /// `path`, which is inside `root`, with each dir between them as it is written on disk, or
-    /// else in `made`, the paths that are not there yet by their keys, so a path written in a dir
-    /// starts with the dir's own
+    /// else as `made` gives the paths that are not there yet by their keys, so a path written in a
+    /// dir starts with the dir's own (not a file's, which has to go away for the dir)
     pub(crate) fn in_dirs_as_written(
         &self,
         path: &Path,
         root: &Path,
-        made: &HashMap<PathBuf, PathBuf>,
+        made: impl Fn(&Path) -> Option<PathBuf>,
     ) -> PathBuf {
         let Ok(rest) = path.strip_prefix(root) else {
             return path.to_path_buf();
@@ -92,8 +91,8 @@ impl Spelling {
             let next = written.join(part);
             written = match parts.peek() {
                 None => next,
-                Some(_) if on_disk(&next) => self.name_on_disk(&written, &next).unwrap_or(next),
-                Some(_) => made.get(self.key(&next).as_ref()).cloned().unwrap_or(next),
+                Some(_) if next.is_dir() => self.name_on_disk(&written, &next).unwrap_or(next),
+                Some(_) => made(&self.key(&next)).unwrap_or(next),
             };
         }
         written

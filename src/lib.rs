@@ -1820,8 +1820,15 @@ impl Koil {
             let key = spelling.key(&full).into_owned();
             match seen.get(&key) {
                 // one that is there, where it was, is not written there: the other one is told
-                // that it is taken (if both are, they are two for the disk)
-                Some((_, there, other)) if (stays || *there) && *other != path => {}
+                // that it is taken (if both are, they are two for the disk), here for a new dir,
+                // which can be written where a dir is that is not listed
+                Some((first, there, other)) if (stays || *there) && *other != path => {
+                    let new = if stays { *first } else { i };
+                    if !(stays && *there) && entries[new].id.is_none() && entries[new].is_dir {
+                        let name = with_slashes(if stays { other } else { &path });
+                        error(new, EntryErrorKind::AlreadyExists(name));
+                    }
+                }
                 Some(&(first, ..)) => {
                     let path = with_slashes(&path);
                     error(i, EntryErrorKind::Duplicate { path, first });
@@ -1855,14 +1862,15 @@ impl Koil {
             .retain(|p, &mut is_dir| !view.contains(p, is_dir));
 
         // what is left was written in other listings (or as a nested name, which no listing of
-        // this view shows): each path it creates, and the index of the ID it creates it with
-        let elsewhere: HashMap<PathBuf, Option<usize>> = (self.diff.with_id.iter())
+        // this view shows): each path it creates, by its key, and the index of the ID it creates it
+        // with
+        let elsewhere: HashMap<PathBuf, (Option<usize>, PathBuf)> = (self.diff.with_id.iter())
             .flat_map(|(&index, (before, afters))| {
                 let created = afters.iter().filter(move |p| *p != before);
                 created.map(move |p| (p, Some(index)))
             })
             .chain(self.diff.without_id.keys().map(|p| (p, None)))
-            .map(|(p, index)| (spelling.key(p).into_owned(), index))
+            .map(|(p, index)| (spelling.key(p).into_owned(), (index, p.clone())))
             .collect();
         // the dirs it is in, which must be dirs
         let mut around_elsewhere: HashSet<&Path> = HashSet::new();
@@ -1875,30 +1883,40 @@ impl Koil {
             }
         }
 
-        // the paths that the changes make, and the dirs they are in, by their keys
-        let mut made: HashMap<PathBuf, PathBuf> = HashMap::new();
-        let make = |made: &mut HashMap<PathBuf, PathBuf>, path: &Path| {
-            for path in path.ancestors() {
-                let key = spelling.key(path);
-                if path == self.current_dir || made.contains_key(key.as_ref()) {
+        // the paths that the changes make, and the dirs they are in, by their keys, each with
+        // whether it is a new dir
+        let mut made: HashMap<PathBuf, (PathBuf, bool)> = HashMap::new();
+        let make = |made: &mut HashMap<PathBuf, (PathBuf, bool)>, path: &Path, new_dir: bool| {
+            for around in path.ancestors() {
+                let key = spelling.key(around);
+                if around == self.current_dir || made.contains_key(key.as_ref()) {
                     break;
                 }
-                made.insert(key.into_owned(), path.to_path_buf());
+                let new_dir = new_dir || around != path;
+                made.insert(key.into_owned(), (around.to_path_buf(), new_dir));
             }
         };
         let afters = self.diff.with_id.values().flat_map(|(_, afters)| afters);
-        for path in self.diff.without_id.keys().chain(afters) {
-            make(&mut made, path);
+        for (path, new_dir) in (self.diff.without_id.iter().map(|(p, is_dir)| (p, *is_dir)))
+            .chain(afters.map(|p| (p, false)))
+        {
+            make(&mut made, path, new_dir);
         }
         // where an entry is written: in a dir that is `dir` on disk, or for another entry, it is
-        // not in `DIR`, or what goes with `dir` would not take it along
-        let mut full = |name: &Path, index: Option<usize>| {
+        // not in `DIR`, or what goes with `dir` would not take it along; and a new dir is the one
+        // that another entry goes in
+        let mut full = |name: &Path, index: Option<usize>, new_dir: bool| {
             let path = self.current_dir.join(name);
             if index.is_some_and(|index| self.ids[index] == path) {
                 return path;
             }
-            let path = spelling.in_dirs_as_written(&path, &self.current_dir, &made);
-            make(&mut made, &path);
+            let mut path = spelling.in_dirs_as_written(&path, &self.current_dir, |key| {
+                made.get(key).map(|(path, _)| path.clone())
+            });
+            if new_dir && let Some((there, true)) = made.get(spelling.key(&path).as_ref()) {
+                path = there.clone();
+            }
+            make(&mut made, &path, new_dir);
             path
         };
 
@@ -1914,7 +1932,7 @@ impl Koil {
 
         // Creates
         for (i, path, is_dir) in without_id {
-            let path = full(&path, None);
+            let path = full(&path, None, is_dir);
             self.diff.without_id.insert(path.clone(), is_dir);
             written.push((i, path, None));
         }
@@ -1946,7 +1964,7 @@ impl Koil {
 
             // Add what we see to `diff`
             for (i, path) in names {
-                let path = full(&path, Some(index));
+                let path = full(&path, Some(index), false);
                 self.diff.push_after(index, path.clone());
                 written.push((i, path, Some(index)));
             }
@@ -1972,7 +1990,8 @@ impl Koil {
             // something else is written there, which applying would create and then fail to
             // put this at (writing the same new entry again is the same create)
             let key = spelling.key(&path);
-            let written_elsewhere = elsewhere.get(key.as_ref()).is_some_and(|&by| by != index);
+            let written_elsewhere = (elsewhere.get(key.as_ref()))
+                .is_some_and(|(by, other)| *by != index || *other != path);
             if written_elsewhere {
                 error(EntryErrorKind::AlreadyExists(name()));
             }
@@ -2113,10 +2132,11 @@ impl Koil {
         }
         // `mkdir -p` does nothing to a dir that is already there
         let new_dir = self.diff.without_id.get(path) == Some(&true);
-        // a rename that only changes the case, on a filesystem that ignores case
+        // a rename that only changes the case, on a filesystem that ignores case, but not a copy
         let renamed = index.is_some_and(|index| {
             let before = &self.ids[index];
-            before == path || same_entry(before, path).unwrap_or(false)
+            let stays = || (self.diff.with_id.get(&index)).is_some_and(|c| c.1.contains(before));
+            before == path || !stays() && same_entry(before, path).unwrap_or(false)
         });
         !(renamed || outcome.frees(path) || new_dir && path.is_dir())
     }
@@ -2142,13 +2162,13 @@ impl Koil {
             .take_while(|p| p.starts_with(&self.current_dir) && *p != self.current_dir);
 
         for parent in parents {
-            if on_disk(parent) && !outcome.gone.contains(parent) {
+            if on_disk(parent) && !outcome.takes_file(parent) {
                 if parent.is_dir() {
                     break;
                 }
                 return Err(self.name(parent));
             }
-            if outcome.files.contains(parent) {
+            if outcome.has_file(parent) {
                 return Err(self.name(parent));
             }
         }

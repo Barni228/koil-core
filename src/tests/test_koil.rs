@@ -1022,6 +1022,81 @@ fn test_names_that_are_one_on_disk() {
 }
 
 #[test]
+fn test_case_of_a_copy_and_of_a_file_with_something_in_it() {
+    let (_temp, mut koil) = koil_with(&["a", "b"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    // `a` stays, so it can not be copied to `A`
+    let (a, b) = (keep(&koil, "a"), keep(&koil, "b"));
+    let copied = [a.clone(), b.clone(), with_id(a.id.unwrap(), "A")];
+    assert_eq!(
+        vec![(2, EntryErrorKind::AlreadyExists("A".into()))],
+        errors(koil.update(&copied).map(|_| koil.clone()))
+    );
+    // nothing goes in a file, whose name is written in another case
+    let not_a_dir = |name: &str| EntryErrorKind::NotADirectory(name.into());
+    let new = [a.clone(), b.clone(), without_id("d/N/x"), without_id("d/n")];
+    assert_eq!(
+        vec![(2, not_a_dir("d/N"))],
+        errors(koil.update(&new).map(|_| koil.clone()))
+    );
+    let renamed = [with_id(a.id.unwrap(), "A"), b, without_id("a/x")];
+    assert_eq!(
+        vec![(2, not_a_dir("a"))],
+        errors(koil.update(&renamed).map(|_| koil.clone()))
+    );
+}
+
+#[test]
+fn test_new_names_in_another_case() {
+    let (_temp, mut koil) = koil_with(&["a", "B"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    // the same new file, written once more in a later update
+    let (a, b) = (keep(&koil, "a"), keep(&koil, "B"));
+    let update =
+        |koil: &mut Koil, name: &str| koil.update(&[a.clone(), b.clone(), without_id(name)]);
+    update(&mut koil, "new/x").unwrap();
+    assert_eq!(
+        vec![(2, EntryErrorKind::AlreadyExists("new/X".into()))],
+        errors(update(&mut koil.clone(), "new/X").map(|_| koil.clone()))
+    );
+    // a new dir is the one something new goes in, and takes the place of a file as it is written
+    let entries = [
+        a.clone(),
+        with_id(b.id.unwrap(), "b/f"),
+        without_id("b/"),
+        without_id("new/"),
+        without_id("New/y"),
+    ];
+    koil.update(&entries).unwrap();
+    let mut made = changes(&koil);
+    made.sort();
+    assert_eq!(
+        vec![
+            "create b/",
+            "create new/",
+            "create new/x",
+            "create new/y",
+            "move B -> b/f"
+        ],
+        made
+    );
+    koil.update(&koil.listing()).unwrap();
+    koil.apply().unwrap();
+    assert_eq!(vec!["b/", "new/", "a"], names(&koil));
+    // nor is one that is listed already
+    let mut entries = koil.listing();
+    entries.push(without_id("NEW/"));
+    assert_eq!(
+        vec![(3, EntryErrorKind::AlreadyExists("NEW".into()))],
+        errors(koil.update(&entries).map(|_| koil.clone()))
+    );
+}
+
+#[test]
 fn test_dir_written_in_another_case() {
     // what goes in `DIR` goes in `dir`, and with it where that is renamed to
     let (temp, mut koil) = koil_with(&["a", "dir/", "dir/x"]);

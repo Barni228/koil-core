@@ -1,5 +1,6 @@
 use crate::apply::{FileId, Undo, file_id, same_entry};
 use crate::serde_path::Repr;
+use crate::spelling::Spelling;
 use crate::{Action, on_disk, planner, rebase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::OnceCell;
@@ -337,7 +338,8 @@ impl Diff {
         let afters: HashSet<&Path> = (self.with_id.values())
             .flat_map(|(_, a)| a.iter().map(PathBuf::as_path))
             .collect();
-        let gone = self.gone_files();
+        let spelling = Spelling::default();
+        let gone = self.gone_files(&spelling);
         let mut missing = BTreeSet::new();
         for path in self
             .without_id
@@ -347,7 +349,7 @@ impl Diff {
         {
             for parent in path.ancestors().skip(1) {
                 let exists = parent.as_os_str().is_empty()
-                    || on_disk(parent) && !gone.contains(parent)
+                    || on_disk(parent) && !gone.contains(spelling.key(parent).as_ref())
                     || self.without_id.contains_key(parent)
                     // a dir that was renamed or copied to this path
                     || afters.contains(parent);
@@ -361,11 +363,11 @@ impl Diff {
     }
 
     /// The files this diff moves away or deletes, which have nothing inside, so what is put
-    /// inside one goes in a new dir made there (see [`planner::order`])
-    fn gone_files(&self) -> HashSet<&Path> {
+    /// inside one goes in a new dir made there (see [`planner::order`]), by their keys
+    fn gone_files(&self, spelling: &Spelling) -> HashSet<PathBuf> {
         (self.with_id.values())
             .filter(|(before, afters)| !afters.contains(before) && !before.is_dir())
-            .map(|(before, _)| before.as_path())
+            .map(|(before, _)| spelling.key(before).into_owned())
             .collect()
     }
 
@@ -508,10 +510,11 @@ fn unchanged((before, afters): &Change) -> bool {
 /// What a [`Diff`] does to the paths it changes, to check a path written in a listing against
 /// the rest of it (see [`Diff::outcome`])
 pub struct Outcome<'a> {
-    /// The paths it makes or leaves a file at
-    pub files: HashSet<&'a Path>,
+    /// The paths it makes or leaves a file at, by their [`Spelling::key`]
+    files: HashSet<PathBuf>,
+    spelling: Spelling,
     /// The files it moves away or deletes, see [`Diff::gone_files`]
-    pub gone: HashSet<&'a Path>,
+    gone: HashSet<PathBuf>,
     /// The dirs it deletes
     deleted: HashSet<&'a Path>,
     /// Where each dir it renames goes, as [`Diff::actions`] picks it
@@ -527,16 +530,17 @@ pub struct Outcome<'a> {
 impl Diff {
     /// See [`Outcome`]
     pub fn outcome(&self) -> Outcome<'_> {
-        let mut files: HashSet<&Path> = (self.without_id.iter())
+        let spelling = Spelling::default();
+        let mut files: HashSet<PathBuf> = (self.without_id.iter())
             .filter(|(_, is_dir)| !**is_dir)
-            .map(|(path, _)| path.as_path())
+            .map(|(path, _)| spelling.key(path).into_owned())
             .collect();
         let mut deleted = HashSet::new();
         let mut renamed = HashMap::new();
         let mut brings = HashMap::new();
         for (before, afters) in self.with_id.values() {
             if !before.is_dir() {
-                files.extend(afters.iter().map(PathBuf::as_path));
+                files.extend(afters.iter().map(|path| spelling.key(path).into_owned()));
                 continue;
             }
             let moved = afters.last().filter(|_| !afters.contains(before));
@@ -553,9 +557,11 @@ impl Diff {
                 _ => {}
             }
         }
+        let gone = self.gone_files(&spelling);
         Outcome {
             files,
-            gone: self.gone_files(),
+            spelling,
+            gone,
             deleted,
             renamed,
             brings,
@@ -571,10 +577,7 @@ impl Outcome<'_> {
     /// filesystem that ignores case. That is asked of the disk for each change once, not for
     /// each path (a thousand files renamed to each other's names took a second)
     pub fn frees(&self, path: &Path) -> bool {
-        if self.gone.contains(path)
-            || self.deleted.contains(path)
-            || self.renamed.contains_key(path)
-        {
+        if self.takes_file(path) || self.deleted.contains(path) || self.renamed.contains_key(path) {
             return true;
         }
         let Ok(file) = file_id(path) else {
@@ -596,6 +599,16 @@ impl Outcome<'_> {
                 // it stays there under its own name, or under this one
                 !afters.iter().any(|a| a == path || a == before)
             })
+    }
+
+    /// Whether it moves away or deletes the file at `path`
+    pub fn takes_file(&self, path: &Path) -> bool {
+        self.gone.contains(self.spelling.key(path).as_ref())
+    }
+
+    /// Whether it makes or leaves a file at `path`
+    pub fn has_file(&self, path: &Path) -> bool {
+        self.files.contains(self.spelling.key(path).as_ref())
     }
 
     /// Where the rename of `path` takes it, `None` if it is not renamed
