@@ -1048,6 +1048,23 @@ fn test_case_of_a_copy_and_of_a_file_with_something_in_it() {
     );
 }
 
+/// A new file written once more as a dir, where the listing of its dir does not show it, is not
+/// the same one
+#[test]
+fn test_new_file_and_dir_at_one_path() {
+    let (_temp, mut koil) = koil_with(&["dir/"]);
+    let dir = keep(&koil, "dir/");
+    koil.update(&[dir.clone(), without_id("dir/x")]).unwrap();
+    koil.update(&[dir.clone(), without_id("dir/x")]).unwrap();
+    assert_eq!(
+        vec![(1, EntryErrorKind::AlreadyExists("dir/x".into()))],
+        errors(
+            koil.update(&[dir, without_id("dir/x/")])
+                .map(|_| koil.clone())
+        )
+    );
+}
+
 #[test]
 fn test_new_names_in_another_case() {
     let (_temp, mut koil) = koil_with(&["a", "B"]);

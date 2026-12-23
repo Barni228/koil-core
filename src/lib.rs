@@ -1996,15 +1996,16 @@ impl Koil {
 
         // what is left was written in other listings (or as a nested name, which no listing of
         // this view shows): each path it creates, by its key, and the index of the ID it creates it
-        // with
-        let elsewhere: HashMap<PathBuf, (Option<usize>, PathBuf)> = (self.diff.with_id.iter())
-            .flat_map(|(&index, (before, afters))| {
-                let created = afters.iter().filter(move |p| *p != before);
-                created.map(move |p| (p, Some(index)))
-            })
-            .chain(self.diff.without_id.keys().map(|p| (p, None)))
-            .map(|(p, index)| (spelling.key(p).into_owned(), (index, p.clone())))
-            .collect();
+        // with, or whether it is a new dir
+        let elsewhere: HashMap<PathBuf, (Result<usize, bool>, PathBuf)> =
+            (self.diff.with_id.iter())
+                .flat_map(|(&index, (before, afters))| {
+                    let created = afters.iter().filter(move |p| *p != before);
+                    created.map(move |p| (p, Ok(index)))
+                })
+                .chain((self.diff.without_id.iter()).map(|(p, is_dir)| (p, Err(*is_dir))))
+                .map(|(p, index)| (spelling.key(p).into_owned(), (index, p.clone())))
+                .collect();
         // the dirs it is in, which must be dirs
         let mut around_elsewhere: HashSet<&Path> = HashSet::new();
         for path in elsewhere.keys() {
@@ -2123,8 +2124,9 @@ impl Koil {
             // something else is written there, which applying would create and then fail to
             // put this at (writing the same new entry again is the same create)
             let key = spelling.key(&path);
-            let written_elsewhere = (elsewhere.get(key.as_ref()))
-                .is_some_and(|(by, other)| *by != index || *other != path);
+            let written_elsewhere = (elsewhere.get(key.as_ref())).is_some_and(|(by, other)| {
+                *by != index.ok_or(self.diff.without_id.get(&path) == Some(&true)) || *other != path
+            });
             if written_elsewhere {
                 error(EntryErrorKind::AlreadyExists(name()));
             }
