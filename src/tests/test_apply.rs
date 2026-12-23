@@ -953,6 +953,56 @@ fn test_history_in_another_session() {
     assert!(other.history().is_empty());
 }
 
+/// What an apply or an undo did is recorded as it goes, so the history can be had from that when
+/// koil is stopped halfway
+#[test]
+fn test_recording() {
+    use std::sync::{Arc, Mutex};
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let mut koil = temp_koil(&temp);
+    let ran: Arc<Mutex<Vec<Ran>>> = Arc::default();
+    let record = || {
+        let ran = ran.clone();
+        move |step: &Ran| ran.lock().unwrap().push(step.clone())
+    };
+    // `a` renamed, `b` deleted, and a new file in a new dir
+    let entries = [
+        with_id(id(&koil, "a"), "a2"),
+        keep(&koil, "dir/"),
+        without_id("new/x"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.recording(record(), |koil| koil.apply()).unwrap();
+    let applied = std::mem::take(&mut *ran.lock().unwrap());
+    assert_eq!(4, applied.len());
+    // kept in a file, as text
+    let kept = serde_json::to_string(&applied).unwrap();
+    let applied: Vec<Ran> = serde_json::from_str(&kept).unwrap();
+    let history = koil.history().to_vec();
+    assert_eq!(history, Ran::recover(Vec::new(), applied.clone()));
+    // nothing changes if it was kept
+    assert_eq!(history, Ran::recover(history.clone(), applied.clone()));
+
+    // only the first two were done: only they are in the history
+    let some = Ran::recover(Vec::new(), applied[..2].to_vec());
+    assert_eq!((1, 2), (some.len(), some[0].steps.len()));
+
+    // an undo that was stopped after two steps leaves the others
+    koil.recording(record(), |koil| koil.undo()).unwrap();
+    let undone = std::mem::take(&mut *ran.lock().unwrap());
+    assert_eq!(history[0].steps.len(), undone.len());
+    let left = Ran::recover(history.clone(), undone[..2].to_vec());
+    assert_eq!(history[0].steps[2..], left[0].steps);
+    assert!(Ran::recover(history, undone).is_empty());
+    assert_eq!(before, snapshot(temp.path()));
+
+    // and nothing is recorded after
+    koil.update(&[keep(&koil, "a")]).unwrap();
+    koil.apply().unwrap();
+    assert!(ran.lock().unwrap().is_empty());
+}
+
 #[test]
 fn test_never_into_itself() {
     let temp = test_temp_dir();

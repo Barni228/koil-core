@@ -3445,9 +3445,12 @@ fn test_refresh() {
 #[test]
 fn test_undo_last_apply_first() {
     let mut koil = test_koil();
-    koil.push_undo(vec![Undo::Trash("a".into())]);
-    koil.push_undo(vec![]);
-    koil.push_undo(vec![Undo::Rename("b".into(), "c".into())]);
+    koil.push_undo(SystemTime::now(), vec![Undo::Trash("a".into())]);
+    koil.push_undo(SystemTime::now(), vec![]);
+    koil.push_undo(
+        SystemTime::now(),
+        vec![Undo::Rename("b".into(), "c".into())],
+    );
     assert_eq!(
         Some(&[Undo::Rename("b".into(), "c".into())][..]),
         koil.undo_steps().unwrap()
@@ -3457,13 +3460,15 @@ fn test_undo_last_apply_first() {
 #[test]
 fn test_undo_trashes_dir_with_its_contents() {
     let mut koil = test_koil();
-    koil.push_undo(vec![
-        Undo::Trash("new/dir/y".into()),
-        Undo::Trash("new/x".into()),
-        Undo::Rename("new2/b".into(), "b".into()),
-        Undo::Trash("new".into()),
+    // in the order the apply did what they revert
+    let steps = vec![
         Undo::Trash("new2".into()),
-    ]);
+        Undo::Trash("new".into()),
+        Undo::Rename("new2/b".into(), "b".into()),
+        Undo::Trash("new/x".into()),
+        Undo::Trash("new/dir/y".into()),
+    ];
+    koil.push_undo(SystemTime::now(), steps);
     assert_eq!(
         Some(
             &[
@@ -3479,7 +3484,7 @@ fn test_undo_trashes_dir_with_its_contents() {
 #[test]
 fn test_undo_is_saved() {
     let mut koil = test_koil();
-    koil.push_undo(vec![Undo::Trash("a".into())]);
+    koil.push_undo(SystemTime::now(), vec![Undo::Trash("a".into())]);
     let loaded = Koil::load_state(&koil.save_state()).unwrap();
     assert_eq!(
         Some(&[Undo::Trash("a".into())][..]),
@@ -3490,7 +3495,7 @@ fn test_undo_is_saved() {
 #[test]
 fn test_undo_with_pending_changes_fails() {
     let mut koil = update_test_dir(&["new"]).unwrap();
-    koil.push_undo(vec![Undo::Trash("a".into())]);
+    koil.push_undo(SystemTime::now(), vec![Undo::Trash("a".into())]);
     assert!(matches!(koil.undo_steps(), Err(KoilError::PendingChanges)));
     assert!(matches!(koil.undo(), Err(KoilError::PendingChanges)));
 }

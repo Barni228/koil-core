@@ -217,6 +217,76 @@ pub struct Applied {
     pub steps: Vec<Undo>,
 }
 
+impl Applied {
+    /// The apply at `time`, with `dir` open, whose actions `steps` revert, in the order it ran
+    /// them: an undo runs them backwards, but the ones that trash what goes to the trash
+    /// anyway, with a dir the apply made it in
+    fn new(time: SystemTime, dir: PathBuf, mut steps: Vec<Undo>) -> Applied {
+        steps.reverse();
+        let mut with_dir = apply::trashed_with_dir(&steps).into_iter();
+        steps.retain(|_| !with_dir.next().unwrap());
+        Applied { time, dir, steps }
+    }
+}
+
+/// What an apply or an undo just did, which [`Koil::recording`] gives while it runs
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ran {
+    /// The apply at `time`, with `dir` open, did what `undo` reverts
+    Applied {
+        time: SystemTime,
+        #[serde(with = "serde_path")]
+        dir: PathBuf,
+        undo: Undo,
+    },
+    /// An undo ran this step of the apply at `time`
+    Undone { time: SystemTime, step: Undo },
+}
+
+impl Ran {
+    /// `history` (see [`Koil::history`]) with what was recorded in `ran`, in order, and not kept
+    /// in it, as koil was stopped before it was done (the program was killed): an apply that is
+    /// not in it, as far as it ran, and without the steps that were undone
+    pub fn recover(mut history: Vec<Applied>, ran: impl IntoIterator<Item = Ran>) -> Vec<Applied> {
+        let mut new: BTreeMap<SystemTime, (PathBuf, Vec<Undo>)> = BTreeMap::new();
+        for ran in ran {
+            match ran {
+                Ran::Applied { time, dir, undo } => {
+                    let (_, steps) = new.entry(time).or_insert_with(|| (dir, Vec::new()));
+                    steps.push(undo);
+                }
+                Ran::Undone { time, step } => {
+                    let applied = history.iter_mut().find(|applied| applied.time == time);
+                    let steps = applied.map(|applied| &mut applied.steps);
+                    if let Some(steps) = steps
+                        && let Some(i) = steps.iter().position(|s| *s == step)
+                    {
+                        steps.remove(i);
+                    }
+                }
+            }
+        }
+        for (time, (dir, steps)) in new {
+            if !history.iter().any(|applied| applied.time == time) {
+                history.push(Applied::new(time, dir, steps));
+            }
+        }
+        history.retain(|applied| !applied.steps.is_empty());
+        history.sort_by_key(|applied| applied.time);
+        history
+    }
+}
+
+/// What [`Koil::recording`] calls
+#[derive(Clone)]
+struct Recorder(Arc<dyn Fn(&Ran) + Send + Sync>);
+
+impl fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Recorder")
+    }
+}
+
 /// The changes that were pending at some point (see [`Koil::pending`]), which
 /// [`Koil::unapply`] has pending again: a frontend keeps them before [`Koil::apply_only`], to
 /// undo it as if it never ran. A frontend keeps them as they are, serialized too
@@ -347,6 +417,11 @@ pub struct Koil {
     #[serde(skip)]
     /// What stops reading the open dir, while [`Koil::until`] reads it
     stop: Option<Arc<AtomicBool>>,
+
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
+    /// What is told of each step, while [`Koil::recording`] runs them
+    record: Option<Recorder>,
 
     #[builder(default = pattern::user_library(), setter(skip))]
     #[serde(skip, default = "pattern::user_library")]
@@ -920,6 +995,22 @@ impl Koil {
         copies
     }
 
+    /// Runs `run`, and calls `record` right after each step that an apply, a
+    /// [`Koil::create_now`] or an undo in it runs, on the thread it runs on
+    /// A frontend keeps each in a file, as [`Koil::history`] has them only once all of it ran,
+    /// and if it is killed before that, what was done could not be undone; then
+    /// [`Ran::recover`] gives the history they make
+    pub fn recording<T>(
+        &mut self,
+        record: impl Fn(&Ran) + Send + Sync + 'static,
+        run: impl FnOnce(&mut Koil) -> T,
+    ) -> T {
+        let before = self.record.replace(Recorder(Arc::new(record)));
+        let result = run(self);
+        self.record = before;
+        result
+    }
+
     /// The steps that [`Koil::undo`] would run to revert the last apply, in order
     /// `None` if there is nothing to undo
     /// Fails if there are changes that are not applied, since undo would make them wrong
@@ -1367,6 +1458,7 @@ impl Koil {
         actions: &[Action],
         for_good: &ForGood,
     ) -> (Vec<bool>, Result<(), KoilError>) {
+        let time = SystemTime::now();
         let mut were_dirs = Vec::with_capacity(actions.len());
         let mut steps = Vec::new();
         let mut result = Ok(());
@@ -1382,6 +1474,13 @@ impl Koil {
             };
             match ran {
                 Ok(step) => {
+                    if let (Some(Recorder(record)), Some(undo)) = (&self.record, &step) {
+                        record(&Ran::Applied {
+                            time,
+                            dir: self.current_dir.clone(),
+                            undo: undo.clone(),
+                        });
+                    }
                     steps.extend(step);
                     were_dirs.push(was_dir);
                     removed.extend(action.removes().map(Path::to_path_buf));
@@ -1398,9 +1497,7 @@ impl Koil {
             }
         }
         self.unsee(&removed);
-        // undo runs the steps backwards
-        steps.reverse();
-        self.push_undo(steps);
+        self.push_undo(time, steps);
         (were_dirs, result)
     }
 
@@ -1430,6 +1527,7 @@ impl Koil {
         let mut result = Ok(());
         let mut removed = HashSet::new();
         for (i, picked) in order {
+            let time = self.undo[*i].time;
             let steps = std::mem::take(&mut self.undo[*i].steps);
             let mut done = vec![false; steps.len()];
             for &k in picked {
@@ -1452,6 +1550,12 @@ impl Koil {
                         source,
                     });
                     break;
+                }
+                if let Some(Recorder(record)) = &self.record {
+                    record(&Ran::Undone {
+                        time,
+                        step: step.clone(),
+                    });
                 }
                 done[k] = true;
                 ran.push((step.clone(), was_dir));
@@ -1520,19 +1624,11 @@ impl Koil {
         needs
     }
 
-    /// Remember `steps` that revert an apply, so [`Koil::undo`] can run them later
-    /// `steps` must be in the order they should run, nothing is remembered if it is empty
-    fn push_undo(&mut self, mut steps: Vec<Undo>) {
-        let with_dir = apply::trashed_with_dir(&steps);
-        let mut with_dir = with_dir.into_iter();
-        steps.retain(|_| !with_dir.next().unwrap());
-
+    /// Remember the apply at `time`, whose actions `steps` revert, in the order it ran them, so
+    /// [`Koil::undo`] can revert it later. Nothing is remembered if there are none
+    fn push_undo(&mut self, time: SystemTime, steps: Vec<Undo>) {
         if !steps.is_empty() {
-            self.undo.push(Applied {
-                time: SystemTime::now(),
-                dir: self.current_dir.clone(),
-                steps,
-            });
+            (self.undo).push(Applied::new(time, self.current_dir.clone(), steps));
         }
     }
 

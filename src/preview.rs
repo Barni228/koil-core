@@ -264,6 +264,7 @@ impl Koil {
             seen: HashMap::new(),
             dirs_seen: Vec::new(),
             stop: Some(stop),
+            record: None,
             library: self.library.clone(),
         }
     }
