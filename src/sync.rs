@@ -413,6 +413,8 @@ impl Koil {
                         conflicts.push(conflict(ConflictKind::Gone, None));
                     }
                     self.diff.with_id.remove(&index);
+                    // nor listed, as a changed entry is, or the next update would delete it
+                    self.current_listing.remove(&index);
                 }
                 Some(now) if intent.stays => {
                     if in_listing {

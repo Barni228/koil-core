@@ -254,6 +254,27 @@ fn test_sync_gone_but_renamed() {
     assert_eq!(vec![EntryError { entry: 2, kind }], error.errors);
 }
 
+/// What was changed in an update already, and then goes from disk, is not a change to apply: it
+/// became a delete of nothing, which stopped the next apply
+#[test]
+fn test_sync_gone_with_a_pending_change() {
+    for name in [None, Some("c")] {
+        let (_tmp, root) = setup();
+        let mut koil = open(&root);
+        let a = id(&koil, "a");
+        let mut entries = listing_with_a(&koil, name.map(|name| with_id(a, name)));
+        entries[1] = with_id(id(&koil, "b"), "b2");
+        koil.update(&entries).unwrap();
+        fs::remove_file(root.join("a")).unwrap();
+        let synced = koil.sync(&koil.listing()).unwrap();
+        assert_eq!(usize::from(name.is_some()), synced.conflicts.len());
+        entries.truncate(2);
+        koil.update(&entries).unwrap();
+        assert_eq!(vec![rename("b", "b2")], actions(&koil, &root));
+        koil.apply().unwrap();
+    }
+}
+
 #[test]
 fn test_sync_gone_but_copied() {
     let (_tmp, root) = setup();
