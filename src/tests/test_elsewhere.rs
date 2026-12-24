@@ -193,3 +193,66 @@ fn id_at(koil: &Koil, path: &str) -> Id {
     koil.id_of(&koil.current_dir().parent().unwrap().join(name))
         .unwrap()
 }
+
+/// A listing as it was read needs no update, which would ask the disk (and wait for a share that
+/// does not answer), unless something is pending in it
+#[test]
+fn test_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    fs::create_dir_all(root.join("dir/sub")).unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    for file in ["dir/a", "dir/b", "other/c"] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    let mut koil = Koil::default();
+    koil.open(root.join("dir")).unwrap();
+    let read = koil.listing();
+    assert!(koil.is_untouched(&read));
+    // edited: one gone, one renamed, one there twice, a new one
+    assert!(!koil.is_untouched(&read[1..]));
+    let edited = |edit: &dyn Fn(&mut Vec<Entry>)| {
+        let mut entries = read.clone();
+        edit(&mut entries);
+        entries
+    };
+    assert!(!koil.is_untouched(&edited(&|e| e[1].name = "new".into())));
+    assert!(!koil.is_untouched(&edited(&|e| e[2] = e[1].clone())));
+    assert!(!koil.is_untouched(&edited(&|e| e.push(without_id("new")))));
+    assert!(!koil.is_untouched(&edited(&|e| e[1].id = None)));
+
+    // something pending in another listing is of no matter
+    koil.open(root.join("other")).unwrap();
+    let c = id(&koil, "c");
+    koil.update(&[with_id(c, "d"), without_id("new/")]).unwrap();
+    koil.open(root.join("dir")).unwrap();
+    assert!(koil.is_untouched(&koil.listing()));
+    assert_eq!(koil.compute_actions().len(), 2);
+    let listing = koil.listing();
+    koil.update(&listing).unwrap();
+    assert_eq!(koil.compute_actions().len(), 2);
+
+    // but what goes in this one is, also in a dir in it, and though its line may be gone
+    for (name, shown) in [("sub/c", 3), ("c", 4)] {
+        let moved: Vec<Entry> = read.iter().cloned().chain([with_id(c, name)]).collect();
+        koil.update(&moved).unwrap();
+        assert_eq!(koil.listing().len(), shown);
+        assert!(!koil.is_untouched(&read));
+        assert!(!koil.is_untouched(&koil.listing()));
+    }
+
+    // nor is one whose deleted or renamed entry is put back as it was
+    let renamed = edited(&|e| e[1].name = "new".into());
+    for edited in [&read[1..], &renamed] {
+        koil.update(edited).unwrap();
+        assert!(!koil.is_untouched(&read));
+        koil.update(&read).unwrap();
+        let actions = koil.compute_actions();
+        assert!(
+            !actions
+                .iter()
+                .any(|a| a.path().starts_with(root.join("dir"))),
+            "{actions:?}"
+        );
+    }
+}

@@ -1916,10 +1916,47 @@ impl Koil {
         usize::try_from(id.0).ok().filter(|&i| i < self.ids.len())
     }
 
+    /// Whether `entries` are just what the listing had when it was read, and nothing is pending
+    /// in it, so there is nothing to update, and nothing to ask the disk about: a share that
+    /// stopped answering would have user wait for it, who may only want to go elsewhere
+    /// What is pending in a dir in the listing counts as in it, though it may not show
+    fn is_untouched(&self, entries: &[Entry]) -> bool {
+        let mut listed = HashSet::new();
+        let mut as_read = |entry: &Entry| {
+            (entry.id.and_then(|id| self.index_of(id))).is_some_and(|index| {
+                self.current_listing.contains(&index)
+                    && listed.insert(index)
+                    && self.relative(&self.ids[index]).as_ref() == Some(&entry.name)
+            })
+        };
+        if entries.len() != self.current_listing.len() || !entries.iter().all(&mut as_read) {
+            return false;
+        }
+        if self.diff.with_id.is_empty() && self.diff.without_id.is_empty() {
+            return true;
+        }
+        let view = self.view();
+        // without asking the disk whether it is a dir
+        let is_here = |path: &Path| {
+            (path.ancestors()).any(|p| view.contains(p, true) || view.contains(p, false))
+        };
+        let new = self.diff.without_id.keys();
+        let written = (self.diff.with_id.values())
+            .flat_map(|(before, afters)| afters.iter().filter(move |after| *after != before));
+        // user can have put the line of one that is deleted back
+        let gone = (self.diff.with_id.values())
+            .filter(|(before, afters)| !afters.contains(before))
+            .map(|(before, _)| before);
+        !new.chain(written).chain(gone).any(|path| is_here(path))
+    }
+
     /// See [`Koil::update`], which runs it on a copy, as it is left half updated if it fails
     fn update_entries(&mut self, entries: &[Entry]) -> Result<Vec<EntryWarning>, UpdateError> {
         if self.shows_drives() {
             return self.update_drives(entries);
+        }
+        if self.is_untouched(entries) {
+            return Ok(Vec::new());
         }
         let mut errors = Vec::new();
         let mut error = |entry, kind| errors.push(EntryError { entry, kind });
