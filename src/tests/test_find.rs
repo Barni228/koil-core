@@ -507,6 +507,25 @@ fn test_find_hidden() {
     );
 }
 
+/// A hidden name in a hidden dir is found by a word for each, in order
+#[test]
+fn test_find_hidden_in_hidden() {
+    let (_tmp, root) = dir_with(&[
+        ".config/app/.env",
+        ".config/.env",
+        ".config/.cache/.env",
+        ".config/app/env",
+        "x/.env",
+    ]);
+    assert_eq!(found(&root, ".env"), ["x/.env"]);
+    let mut both = found(&root, ".config .env");
+    both.sort();
+    assert_eq!(both, [".config/.env", ".config/app/.env"]);
+    assert_eq!(found(&root, ".env .config"), [""; 0]);
+    assert_eq!(found(&root, ".config/ .c .env"), [".config/.cache/.env"]);
+    assert_eq!(found(&root, ".config/ /env"), [".config/app/env"]);
+}
+
 #[test]
 fn test_find_skips_without() {
     let view = |words: &str| View {

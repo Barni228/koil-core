@@ -220,9 +220,16 @@ impl Find {
     /// A glob of the hidden paths it finds even while hidden entries are not shown, which a
     /// word that starts with a `.` can only be about (`.gitignore`, `.config nvim`), as a part
     /// of a glob that starts with one is; `None` if there is no such word
+    /// Some of those words, in order, can each be a hidden name of a path (`.config .env`)
     pub(crate) fn hidden_glob(&self) -> Option<String> {
+        // each more doubles the globs, and `Dots` reads only so many
+        const MOST: usize = 4;
+        let last = self.words.len().checked_sub(1)?;
+        let hidden = (self.words.iter().enumerate()).filter(|(_, word)| word.is_hidden());
+        // the dirs before a word, and the names in them that the words so far are
+        let mut before = vec![String::new()];
         let mut globs = Vec::new();
-        for (i, word) in (self.words.iter().enumerate()).filter(|(_, word)| word.is_hidden()) {
+        for (i, word) in hidden.take(MOST) {
             let pieces: Vec<String> = (word.pieces.iter())
                 .map(|piece| escape_special(piece, false))
                 .collect();
@@ -230,12 +237,15 @@ impl Find {
             if !word.has_wildcard() {
                 name.push('*');
             }
-            // a dir, and the words after it can be in what is inside it
-            globs.push(match i + 1 < self.words.len() {
-                true => format!("{name}/**"),
-                false => format!("{name}/"),
-            });
-            globs.push(name);
+            for dirs in before.clone() {
+                // a dir, and the words after it can be in what is inside it
+                globs.push(match i < last {
+                    true => format!("{dirs}{name}/**"),
+                    false => format!("{dirs}{name}/"),
+                });
+                globs.push(format!("{dirs}{name}"));
+                before.push(format!("{dirs}{name}/**/"));
+            }
         }
         (!globs.is_empty()).then(|| format!("**/{{{}}}", globs.join(",")))
     }
