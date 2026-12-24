@@ -1739,6 +1739,27 @@ impl Koil {
                 self.current_listing.insert(index);
             }
         }
+        self.drop_dirs_there();
+    }
+
+    /// Take the new dirs that are on disk already, and stay there, out of the diff: making them
+    /// changes nothing, and the listing would have them twice, once it shows the one on disk
+    /// (one written where a hidden one is, which user may write to go into it)
+    fn drop_dirs_there(&mut self) {
+        let there: Vec<PathBuf> = (self.diff.without_id.iter())
+            .filter(|(path, is_dir)| **is_dir && path.is_dir())
+            .map(|(path, _)| path.clone())
+            .collect();
+        if there.is_empty() {
+            return;
+        }
+        let outcome = self.diff.outcome();
+        let there: Vec<PathBuf> = (there.into_iter())
+            .filter(|path| !outcome.frees(path))
+            .collect();
+        for path in there {
+            self.diff.without_id.remove(&path);
+        }
     }
 
     /// Which paths the listing shows
@@ -2152,6 +2173,7 @@ impl Koil {
             }
         }
 
+        self.drop_dirs_there();
         errors.sort_by_key(|e| e.entry);
         warnings.sort_by_key(|w| w.entry);
         match errors.is_empty() {

@@ -890,11 +890,45 @@ fn test_not_already_exists() {
     let mut koil = Koil::default();
     koil.open(temp.path()).unwrap();
     koil.update(&[without_id(".cache/")]).unwrap();
+    // nor is it pending, or listed twice once hidden entries are shown
+    assert!(!koil.has_changes());
+    koil.set_settings(Settings {
+        show_hidden: true,
+        ..Settings::default()
+    })
+    .unwrap();
+    assert_eq!(vec![keep(&koil, ".cache/")], koil.listing());
+    koil.set_settings(Settings::default()).unwrap();
     // but not a file
     assert_eq!(
         vec![(0, EntryErrorKind::AlreadyExists(".cache".into()))],
         errors(koil.update(&[without_id(".cache")]).map(|_| koil.clone()))
     );
+}
+
+/// A dir written in a listing that shows it, once something else made it
+#[test]
+fn test_new_dir_made_by_others() {
+    let (temp, mut koil) = koil_with(&["d/", "e/", "e/x"]);
+    koil.update(&[
+        keep(&koil, "d/"),
+        with_id(id(&koil, "e"), "f"),
+        without_id("e/"),
+        without_id("n/"),
+        without_id("n/a"),
+    ])
+    .unwrap();
+    koil.open("d").unwrap();
+    fs::create_dir(temp.path().join("n")).unwrap();
+    koil.open("..").unwrap();
+    // the new `e` stays, as the one there is renamed
+    assert_eq!(
+        vec!["move e -> f", "create n/a", "create e/"],
+        changes(&koil)
+    );
+    let listing = koil.listing();
+    koil.update(&listing).unwrap();
+    assert_eq!(listing, koil.listing());
 }
 
 #[test]
