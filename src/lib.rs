@@ -1293,6 +1293,12 @@ impl Koil {
         self.ids.get(self.index_of(id)?).map(PathBuf::as_path)
     }
 
+    /// Whether what is at the path of `id` is in the open dir (or matches its pattern), as koil
+    /// last read it: the next [`Koil::update`] takes one that is, but has no entry, as deleted
+    pub fn is_listed(&self, id: Id) -> bool {
+        (self.index_of(id)).is_some_and(|index| self.current_listing.contains(&index))
+    }
+
     /// The ID of `path`, `None` if koil has not seen it in any dir it opened
     pub fn id_of(&self, path: &Path) -> Option<Id> {
         self.ids.iter().position(|p| p == path).map(to_id)
