@@ -1491,6 +1491,42 @@ fn test_moved_into_each_other_by_a_delete() {
     assert!(koil.history().is_empty());
 }
 
+/// What was changed in a dir before it was deleted in the listing above is no error there, or
+/// nothing would leave the dir's listing: only what is written since is
+#[test]
+fn test_deleted_dir_with_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("d")).unwrap();
+    for name in ["a", "b", "x"] {
+        fs::write(temp.path().join("d").join(name), name).unwrap();
+    }
+    let mut koil = Koil::default();
+    koil.open(temp.path().join("d")).unwrap();
+    let (a, b) = (id(&koil, "a"), id(&koil, "b"));
+    let changed = [
+        with_id(a, "a"),
+        with_id(a, "a2"),
+        with_id(b, "b2"),
+        without_id("new"),
+    ];
+    koil.update(&changed).unwrap();
+    koil.open("..").unwrap();
+    koil.update(&[]).unwrap();
+    koil.open("d").unwrap();
+    let mut listing = koil.listing();
+    assert_eq!(4, listing.len());
+    koil.update(&listing).unwrap();
+    assert_eq!(listing, koil.listing());
+    listing.push(without_id("c"));
+    assert_eq!(
+        vec![(
+            4,
+            EntryErrorKind::IntoDeleted(with_slashes(koil.current_dir()))
+        )],
+        errors(koil.update(&listing).map(|_| koil.clone()))
+    );
+}
+
 #[test]
 fn test_into_deleted() {
     let into_deleted = |name: &str| EntryErrorKind::IntoDeleted(name.into());

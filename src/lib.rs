@@ -1956,22 +1956,10 @@ impl Koil {
             }
         }
 
-        let view = self.view();
-        let ids = &self.ids;
         let was_renamed = self.diff.renamed_and_copied();
-
-        // clear the diff for the current listing, since it is outdated
-        self.diff.with_id.retain(|&index, (before, afters)| {
-            let is_dir = ids[index].is_dir();
-            afters.retain(|p| !view.contains(p, is_dir));
-            // if before and after are from this listing, remove this from diff
-            // or if before and after are exactly the same, then also remove it
-            (!afters.is_empty() || !view.contains(before, is_dir))
-                && afters.as_slice() != [before.as_path()]
-        });
-        self.diff
-            .without_id
-            .retain(|p, &mut is_dir| !view.contains(p, is_dir));
+        // the diff of the current listing is outdated
+        let elsewhere = self.diff_elsewhere();
+        let old = std::mem::replace(&mut self.diff, elsewhere);
 
         // what is left was written in other listings (or as a nested name, which no listing of
         // this view shows): each path it creates, by its key, and the index of the ID it creates it
@@ -2126,7 +2114,15 @@ impl Koil {
                 error(EntryErrorKind::NotADirectory(name()));
             }
             let way = outcome.way(&path);
-            if let Some(dir) = way.deleted {
+            // what was there already is shown, though the dir was deleted since in the listing
+            // it is in: as an error, no key would leave this one
+            let written_before = match index {
+                Some(index) => (old.with_id.get(&index)).is_some_and(|c| c.1.contains(&path)),
+                None => old.without_id.contains_key(&path),
+            };
+            if let Some(dir) = way.deleted
+                && !written_before
+            {
                 let dir = self.relative(dir).unwrap_or_else(|| with_slashes(dir));
                 error(EntryErrorKind::IntoDeleted(dir));
             }
@@ -2161,6 +2157,34 @@ impl Koil {
         match errors.is_empty() {
             true => Ok(warnings),
             false => Err(UpdateError { errors, warnings }),
+        }
+    }
+
+    /// The changes made in other listings, or in this one as names that it does not show (like
+    /// `dir/a`): the diff without the open one's
+    fn diff_elsewhere(&self) -> Diff {
+        let view = self.view();
+        let with_id = self
+            .diff
+            .with_id
+            .iter()
+            .filter_map(|(&index, (before, afters))| {
+                let is_dir = self.ids[index].is_dir();
+                let afters: Vec<PathBuf> = (afters.iter())
+                    .filter(|p| !view.contains(p, is_dir))
+                    .cloned()
+                    .collect();
+                // not if before and after are from this listing, nor if they are the same
+                let elsewhere = (!afters.is_empty() || !view.contains(before, is_dir))
+                    && afters.as_slice() != [before.as_path()];
+                elsewhere.then(|| (index, (before.clone(), afters)))
+            });
+        let without_id = (self.diff.without_id.iter())
+            .filter(|&(p, &is_dir)| !view.contains(p, is_dir))
+            .map(|(p, is_dir)| (p.clone(), *is_dir));
+        Diff {
+            with_id: with_id.collect(),
+            without_id: without_id.collect(),
         }
     }
 
