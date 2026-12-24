@@ -7,10 +7,9 @@ use crate::spelling::composed;
 use crate::sync::Seen;
 use crate::{GlobError, Koil, OpenError, OverLimit, Settings, SortBy, is_hidden};
 use fancy_regex::{Absent, Assertion, Expr, LookAround, Regex, RegexBuilder};
-use globset::{GlobBuilder, GlobMatcher};
+use globset::GlobBuilder;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use regex_automata::dfa::{Automaton, StartKind, dense};
-use regex_automata::util::syntax;
 use regex_automata::{Anchored, Input};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -131,11 +130,8 @@ impl Pattern {
                     return Err(invalid(GlobError::PosixClass(name)));
                 }
                 let (rest, dirs_only) = split_slash(glob);
-                let compiled = glob_builder(&composed(rest))
-                    .build()
-                    .map_err(|source| invalid(source.into()))?;
                 Ok(Matcher::Glob {
-                    glob: compiled.compile_matcher(),
+                    glob: glob_regex(&composed(rest)).map_err(|source| invalid(source.into()))?,
                     dirs_only,
                     any_case: ignores_case(glob),
                 })
@@ -206,8 +202,8 @@ pub(crate) struct TooSlow;
 #[derive(Clone)]
 pub(crate) enum Matcher {
     Glob {
-        /// The glob without its trailing `/`
-        glob: GlobMatcher,
+        /// The glob without its trailing `/` (see [`glob_regex`])
+        glob: Regex,
         /// Whether it had a trailing `/`, so it matches only dirs
         dirs_only: bool,
         /// See [`ignores_case`]
@@ -233,8 +229,8 @@ impl Matcher {
                 glob,
                 dirs_only: true,
                 ..
-            } => Ok(text.strip_suffix('/').is_some_and(|t| glob.is_match(t))),
-            Matcher::Glob { glob, .. } => Ok(glob.is_match(&*text)),
+            } => Ok((text.strip_suffix('/')).is_some_and(|t| is_glob_match(glob, t))),
+            Matcher::Glob { glob, .. } => Ok(is_glob_match(glob, &text)),
             Matcher::Regex(regex) => regex.is_match(&text),
         }
     }
@@ -252,21 +248,16 @@ impl Matcher {
     /// for a regex that looks around, more, see [`RegexMatcher::loose`]), as a DFA, `None` if
     /// it would be too big, or there is no such regex
     fn dfa(&self) -> Option<dense::DFA<Vec<u32>>> {
-        // a glob is matched as bytes, where `.` also matches a new line, like globset does
-        let (regex, glob) = match self {
-            Matcher::Glob { glob, .. } => (glob.glob().regex(), true),
-            Matcher::Regex(regex) => (regex.loose.as_deref()?, false),
+        let regex = match self {
+            Matcher::Glob { glob, .. } => glob.as_str(),
+            Matcher::Regex(regex) => regex.loose.as_deref()?,
         };
         let size = Some(DFA_SIZE_LIMIT);
         let config = dense::Config::new()
             .start_kind(StartKind::Anchored)
             .determinize_size_limit(size)
             .dfa_size_limit(size);
-        dense::Builder::new()
-            .configure(config)
-            .syntax(syntax::Config::new().utf8(!glob).dot_matches_new_line(glob))
-            .build(regex)
-            .ok()
+        dense::Builder::new().configure(config).build(regex).ok()
     }
 }
 
@@ -601,17 +592,45 @@ fn regex_ignores_case(regex: &str) -> bool {
     ignores_case(&NOT_TEXT.replace_all(regex, ""))
 }
 
-/// A builder of `glob` as koil reads globs
-fn glob_builder(glob: &str) -> GlobBuilder<'_> {
-    let mut builder = GlobBuilder::new(glob);
-    builder
+/// The regex of `glob`, as koil reads globs, of characters: globset makes one of bytes, where a
+/// `?` or a `[!a]` is a byte, so `caf?` would not match `café`
+fn glob_regex(glob: &str) -> Result<Regex, globset::Error> {
+    let bytes = GlobBuilder::new(glob)
         .literal_separator(true)
         // globset's default is off on Windows, where `\` is a separator, but patterns use
         // only `/`
         .backslash_escape(true)
         // `a{,.txt}` is `a` or `a.txt`, as a shell expands it
-        .empty_alternates(true);
-    builder
+        .empty_alternates(true)
+        .build()?;
+    // in it, only what is not ASCII is written as its bytes (`\xc3\xa9`), after one another
+    let mut regex = String::from("(?s)");
+    let mut character = Vec::new();
+    let mut rest = bytes.regex().strip_prefix("(?-u)").unwrap_or(bytes.regex());
+    while let Some(c) = rest.chars().next() {
+        let escaped = (rest.strip_prefix("\\x")).and_then(|hex| hex.get(..2));
+        if let Some(byte) = escaped.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            character.push(byte);
+            if let Ok(text) = std::str::from_utf8(&character) {
+                regex += text;
+                character.clear();
+            }
+            rest = &rest[4..];
+            continue;
+        }
+        // what is escaped is one with its `\`, or a `\\x41` would be read as a byte
+        let end = c.len_utf8() + (c == '\\') as usize;
+        regex += &rest[..end];
+        rest = &rest[end..];
+    }
+    // a glob that globset reads is always a regex
+    Ok(Regex::new(&regex).expect("globset made it"))
+}
+
+/// Whether `text` is matched by the regex `glob` (see [`glob_regex`]), which never goes back over
+/// it, so it is never too slow
+fn is_glob_match(glob: &Regex, text: &str) -> bool {
+    glob.is_match(text).unwrap_or(false)
 }
 
 /// A piece of a glob, as globset reads it
@@ -758,7 +777,7 @@ enum GlobPart {
     /// `**`, any number of dirs that are not hidden
     Dirs,
     /// One name, and whether the part starts with a `.`, so it can match a hidden one
-    Name(GlobMatcher, bool),
+    Name(Regex, bool),
 }
 
 impl GlobParts {
@@ -793,7 +812,7 @@ impl GlobParts {
             .map(|part| match part.as_str() {
                 "**" => Some(GlobPart::Dirs),
                 part => {
-                    let glob = glob_builder(part).build().ok()?.compile_matcher();
+                    let glob = glob_regex(part).ok()?;
                     Some(GlobPart::Name(
                         glob,
                         part.starts_with('.') || part.starts_with("\\."),
@@ -846,7 +865,7 @@ impl GlobParts {
             for (i, part) in parts.iter().enumerate().filter(|&(i, _)| states[i]) {
                 match part {
                     GlobPart::Dirs if !hidden && shut != Some(at) => next[i] = true,
-                    GlobPart::Name(glob, dot) if (*dot || !hidden) && glob.is_match(name) => {
+                    GlobPart::Name(glob, dot) if (*dot || !hidden) && is_glob_match(glob, name) => {
                         next[i + 1] = true;
                     }
                     _ => {}

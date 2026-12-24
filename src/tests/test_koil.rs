@@ -2308,6 +2308,54 @@ fn test_complete_drives() {
     assert_eq!((0, vec![slashed]), complete(&drives, &letter));
 }
 
+/// A `?` and a class are a character, not a byte, and what looks like a byte's escape is not one
+#[test]
+fn test_glob_characters() {
+    let matches = |glob: &str, text: &str| {
+        let matcher = Pattern::Glob(glob.into()).matcher(&[]).unwrap();
+        matcher.is_match_text(text).unwrap()
+    };
+    for (glob, text, expected) in [
+        ("caf?.txt", "café.txt", true),
+        ("caf??.txt", "café.txt", false),
+        ("caf[!a].txt", "café.txt", true),
+        ("caf[eé].txt", "café.txt", true),
+        ("caf[à-ü].txt", "CAFÉ.txt", true),
+        ("caf[!à-ü].txt", "café.txt", false),
+        ("日?", "日本", true),
+        ("{?,ab}/*", "語/x", true),
+        ("a?b", "a\nb", true),
+        ("a?b", "a/b", false),
+        ("a[!c]b", "a/b", false),
+        ("\\\\x41", "\\x41", true),
+        ("\\\\x41", "\\a", false),
+        ("x41", "a", false),
+        ("*.??", "a.é#", true),
+    ] {
+        assert_eq!(matches(glob, text), expected, "{glob} {text}");
+    }
+    // nothing in `é/` can match, so it is not entered, and what can is
+    let skips = |glob: &str, dir: &str| {
+        let view = View {
+            base: "/base".into(),
+            matcher: Some(Pattern::Glob(glob.into()).matcher(&[]).unwrap()),
+        };
+        Prune::new(&view)
+            .unwrap()
+            .skips_inside(&Path::new("/base").join(dir))
+    };
+    assert!(skips("[!é]/*/x", "é"));
+    assert!(!skips("?/*/x", "é"));
+    assert!(skips("?/*/x", "éa"));
+    // a hidden name's part is matched so too
+    let dots = |glob: &str| {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(".é"), "").unwrap();
+        names(&temp_koil(&temp, Settings::default(), glob))
+    };
+    assert_eq!(dots(".?"), [".é"]);
+}
+
 #[test]
 fn test_glob_absolute() {
     let mut koil = Koil::default();
