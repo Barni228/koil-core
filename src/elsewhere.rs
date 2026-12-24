@@ -1,0 +1,120 @@
+//! What is pending elsewhere than in the open listing, which [`Koil::update`] leaves as it is, see
+//! [`Koil::keep_elsewhere`]
+
+use crate::Koil;
+use crate::diff::Diff;
+use crate::pattern::View;
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
+
+impl Koil {
+    /// Keep the changes that are pending elsewhere than in the open listing (in other listings,
+    /// or in this one under names that it does not show, like `dir/a`) for
+    /// [`Koil::back_elsewhere`], and give their number: the one of those kept that are the
+    /// same, if there are
+    ///
+    /// What an update moves out of the listing is not in it anymore, so the next one leaves it
+    /// where it is, also when user's undo gave the listing the entry back: then it was a copy,
+    /// and a new file made so stayed with nothing to show it. A frontend whose undo gives
+    /// `update` an older listing keeps them after each update, with the text it shows then,
+    /// and goes back to those of the text that is shown after an undo or a redo
+    ///
+    /// They follow what [`Koil::sync`] finds, and are forgotten by what applies or undoes
+    /// changes (but [`Koil::unapply`] has those of its [`Pending`](crate::Pending) again)
+    pub fn keep_elsewhere(&mut self) -> usize {
+        let now = self.diff_elsewhere(&self.view());
+        if let Some(kept) = self.elsewhere.iter().rposition(|kept| *kept == now) {
+            return kept;
+        }
+        self.elsewhere.push(now);
+        self.elsewhere.len() - 1
+    }
+
+    /// Have the changes that [`Koil::keep_elsewhere`] kept as `kept` pending elsewhere, in place
+    /// of those that are now. What is pending in the open listing is what the next
+    /// [`Koil::update`] reads
+    pub fn back_elsewhere(&mut self, kept: usize) {
+        if let Some(kept) = self.elsewhere.get(kept) {
+            self.diff = kept.clone();
+        }
+    }
+
+    /// Forget what [`Koil::keep_elsewhere`] kept, as a listing is shown that no older one can
+    /// come back in the place of
+    pub fn forget_elsewhere(&mut self) {
+        self.elsewhere.clear();
+    }
+
+    /// The changes made in other listings, or in this one as names that it does not show (like
+    /// `dir/a`): the diff without the open one's (which shows `view`)
+    pub(crate) fn diff_elsewhere(&self, view: &View) -> Diff {
+        let with_id = self
+            .diff
+            .with_id
+            .iter()
+            .filter_map(|(&index, (before, afters))| {
+                let is_dir = self.ids[index].is_dir();
+                let afters: Vec<PathBuf> = (afters.iter())
+                    .filter(|p| !view.contains(p, is_dir))
+                    .cloned()
+                    .collect();
+                // not if before and after are from this listing, nor if they are the same
+                let elsewhere = (!afters.is_empty() || !view.contains(before, is_dir))
+                    && afters.as_slice() != [before.as_path()];
+                elsewhere.then(|| (index, (before.clone(), afters)))
+            });
+        let without_id = (self.diff.without_id.iter())
+            .filter(|&(p, &is_dir)| !view.contains(p, is_dir))
+            .map(|(p, is_dir)| (p.clone(), *is_dir));
+        Diff {
+            with_id: with_id.collect(),
+            without_id: without_id.collect(),
+        }
+    }
+
+    /// Take back what goes in the new dirs that the listing had with `old` as the diff, and that
+    /// have no entry anymore, nor anything in them, in `written` (paths): user deleted them. A
+    /// dir that is only there for what goes in it came back at each update otherwise, as
+    /// deleting its entry changed nothing. What moves in it stays where it is, as deleting it
+    /// with the dir would lose more than the entry says
+    /// Gives the indexes of those that stay now, which have no entry either
+    pub(crate) fn take_back(
+        &mut self,
+        old: &Diff,
+        view: &View,
+        written: impl Iterator<Item = PathBuf>,
+    ) -> HashSet<usize> {
+        let mut stay = HashSet::new();
+        // nothing goes anywhere else
+        if self.diff.without_id.is_empty() && self.diff.with_id.values().all(|c| c.1.is_empty()) {
+            return stay;
+        }
+        let new = old.without_id.iter().filter(|(_, is_dir)| **is_dir);
+        let mut gone: BTreeSet<PathBuf> = new.map(|(path, _)| path.clone()).collect();
+        gone.extend(old.missing_parents());
+        gone.retain(|dir| view.contains(dir, true));
+        if gone.is_empty() {
+            return stay;
+        }
+        for path in written {
+            for dir in path.ancestors() {
+                gone.remove(dir);
+            }
+        }
+        if gone.is_empty() {
+            return stay;
+        }
+        let in_gone = |path: &PathBuf| gone.iter().any(|dir| path.starts_with(dir));
+        self.diff.without_id.retain(|path, _| !in_gone(path));
+        self.diff.with_id.retain(|&index, (before, afters)| {
+            let count = afters.len();
+            afters.retain(|path| !in_gone(path));
+            let taken = afters.len() < count && (afters.is_empty() || *afters == [before.clone()]);
+            if taken {
+                stay.insert(index);
+            }
+            !taken
+        });
+        stay
+    }
+}

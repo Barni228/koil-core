@@ -424,7 +424,7 @@ impl Koil {
                         edits.extend(remove(&changed));
                         conflicts.push(conflict(ConflictKind::Gone, None));
                     }
-                    self.diff.with_id.remove(&index);
+                    self.forget_change(index);
                     // nor listed, as a changed entry is, or the next update would delete it
                     self.current_listing.remove(&index);
                 }
@@ -460,7 +460,7 @@ impl Koil {
                     if in_listing {
                         edits.push(Edit::Add(entry_at(index, &now)));
                     }
-                    self.diff.with_id.remove(&index);
+                    self.forget_change(index);
                     conflicts.push(conflict(ConflictKind::Deleted, Some(now)));
                 }
                 Some(now) => {
@@ -528,6 +528,13 @@ impl Koil {
             moved,
             warning,
         })
+    }
+
+    /// Take the change of `index` back, also where [`Koil::keep_elsewhere`] kept it
+    fn forget_change(&mut self, index: usize) {
+        for diff in std::iter::once(&mut self.diff).chain(&mut self.elsewhere) {
+            diff.with_id.remove(&index);
+        }
     }
 
     /// What user wants done with `index` (see [`Intent`]), from what they `written` in the
@@ -698,14 +705,16 @@ impl Koil {
         for (dir, _) in &mut self.dirs_seen {
             follow(dir);
         }
-        for (before, afters) in self.diff.with_id.values_mut() {
-            follow(before);
-            afters.iter_mut().for_each(follow);
-        }
-        let created = std::mem::take(&mut self.diff.without_id);
-        for (mut path, is_dir) in created {
-            follow(&mut path);
-            self.diff.without_id.insert(path, is_dir);
+        for diff in std::iter::once(&mut self.diff).chain(&mut self.elsewhere) {
+            for (before, afters) in diff.with_id.values_mut() {
+                follow(before);
+                afters.iter_mut().for_each(follow);
+            }
+            let created = std::mem::take(&mut diff.without_id);
+            for (mut path, is_dir) in created {
+                follow(&mut path);
+                diff.without_id.insert(path, is_dir);
+            }
         }
         for applied in &mut self.undo {
             follow(&mut applied.dir);

@@ -20,6 +20,7 @@ use typed_builder::TypedBuilder;
 pub mod apply;
 mod diff;
 mod drives;
+mod elsewhere;
 mod error;
 mod find;
 mod location;
@@ -315,8 +316,11 @@ impl fmt::Debug for Recorder {
 /// [`Koil::unapply`] has pending again: a frontend keeps them before [`Koil::apply_only`], to
 /// undo it as if it never ran. A frontend keeps them as they are, serialized too
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Pending(Diff);
+pub struct Pending {
+    diff: Diff,
+    /// What [`Koil::keep_elsewhere`] kept until then
+    elsewhere: Vec<Diff>,
+}
 
 /// An apply of [`Koil::history`], as [`Koil::undo_only`] can revert it, see
 /// [`Koil::undoable`]
@@ -419,6 +423,11 @@ pub struct Koil {
     #[builder(default, setter(skip))]
     /// Partial diff, which stores all changes made in other listings
     diff: Diff,
+
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
+    /// What was pending elsewhere than in the open listing, see [`Koil::keep_elsewhere`]
+    elsewhere: Vec<Diff>,
 
     #[builder(default, setter(skip))]
     #[serde(default)]
@@ -1219,7 +1228,10 @@ impl Koil {
 
     /// The changes pending now, for [`Koil::unapply`] to have pending again
     pub fn pending(&self) -> Pending {
-        Pending(self.diff.clone())
+        Pending {
+            diff: self.diff.clone(),
+            elsewhere: self.elsewhere.clone(),
+        }
     }
 
     /// Revert `applied`, the last apply of [`Koil::history`] (see [`Koil::undo_only`]), and
@@ -1252,7 +1264,8 @@ impl Koil {
         let steps = (0..self.undo[last].steps.len()).collect();
         let (ran, result) = self.revert(&[(last, steps)], &ForGood::only(for_good))?;
         if result.is_ok() {
-            self.diff = pending.0;
+            self.diff = pending.diff;
+            self.elsewhere = pending.elsewhere;
         } else {
             let mut left = std::mem::take(&mut self.diff);
             left.after_undo(ran.iter().map(|(step, was_dir)| (step, *was_dir)));
@@ -1272,6 +1285,7 @@ impl Koil {
     /// Use this after the actions were applied, so the listing shows what is on disk now
     /// IDs are kept, so an ID never starts pointing to a different path
     pub fn refresh(&mut self) -> io::Result<Option<Warning>> {
+        self.forget_elsewhere();
         self.diff = Diff::default();
         self.reopen()
     }
@@ -1404,6 +1418,7 @@ impl Koil {
         // before anything runs, or changes
         can_delete(steps, for_good)?;
         let (were_dirs, result) = self.run(steps, for_good);
+        self.forget_elsewhere();
         let mut left = std::mem::take(&mut self.diff);
         // only those that ran
         left.after_steps(steps.iter().zip(were_dirs));
@@ -1979,8 +1994,14 @@ impl Koil {
 
         let was_renamed = self.diff.renamed_and_copied();
         // the diff of the current listing is outdated
-        let elsewhere = self.diff_elsewhere();
+        let view = self.view();
+        let elsewhere = self.diff_elsewhere(&view);
         let old = std::mem::replace(&mut self.diff, elsewhere);
+        let dir = self.current_dir.clone();
+        let written = (without_id.iter().map(|(_, path, _)| path))
+            .chain(with_id.values().flatten().map(|(_, path)| path))
+            .map(|path| dir.join(path));
+        let stay = self.take_back(&old, &view, written);
 
         // what is left was written in other listings (or as a nested name, which no listing of
         // this view shows): each path it creates, by its key, and the index of the ID it creates it
@@ -2044,7 +2065,7 @@ impl Koil {
 
         // if something existed before, but does not exist now, tell the diff that it used to exist
         for &index in &self.current_listing {
-            if !with_id.contains_key(&index) {
+            if !with_id.contains_key(&index) && !stay.contains(&index) {
                 self.diff.set_before(index, self.ids[index].clone());
             }
         }
@@ -2179,34 +2200,6 @@ impl Koil {
         match errors.is_empty() {
             true => Ok(warnings),
             false => Err(UpdateError { errors, warnings }),
-        }
-    }
-
-    /// The changes made in other listings, or in this one as names that it does not show (like
-    /// `dir/a`): the diff without the open one's
-    fn diff_elsewhere(&self) -> Diff {
-        let view = self.view();
-        let with_id = self
-            .diff
-            .with_id
-            .iter()
-            .filter_map(|(&index, (before, afters))| {
-                let is_dir = self.ids[index].is_dir();
-                let afters: Vec<PathBuf> = (afters.iter())
-                    .filter(|p| !view.contains(p, is_dir))
-                    .cloned()
-                    .collect();
-                // not if before and after are from this listing, nor if they are the same
-                let elsewhere = (!afters.is_empty() || !view.contains(before, is_dir))
-                    && afters.as_slice() != [before.as_path()];
-                elsewhere.then(|| (index, (before.clone(), afters)))
-            });
-        let without_id = (self.diff.without_id.iter())
-            .filter(|&(p, &is_dir)| !view.contains(p, is_dir))
-            .map(|(p, is_dir)| (p.clone(), *is_dir));
-        Diff {
-            with_id: with_id.collect(),
-            without_id: without_id.collect(),
         }
     }
 

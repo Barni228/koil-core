@@ -260,6 +260,7 @@ impl Koil {
             current_dir: self.current_dir.clone(),
             pattern: self.pattern.clone(),
             diff: self.diff.clone(),
+            elsewhere: Vec::new(),
             undo: Vec::new(),
             seen: HashMap::new(),
             dirs_seen: Vec::new(),
