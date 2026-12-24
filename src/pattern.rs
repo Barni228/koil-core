@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// How much opening a pattern can read, so one that matches too much (like `.*` in a home dir)
@@ -1160,17 +1160,51 @@ pub(crate) fn expand_commas(regex: &str) -> String {
 
 /// A walk of `dir`, without hidden entries unless `show_hidden`, and without what git ignores
 /// (and the `.git` dir) if `gitignore`, see [`Koil::walk`]
+/// In a dir whose own `.git` is no repo ([`not_a_repo`]), `ignore` would take it for one, so
+/// git ignores nothing then: what is in its dirs is to be walked apart, from each of them
 pub(crate) fn walker(dir: &Path, show_hidden: bool, gitignore: bool) -> WalkBuilder {
     let mut walk = WalkBuilder::new(dir);
+    set_up(&mut walk, show_hidden, gitignore);
+    let ignores = gitignore && !not_a_repo(dir);
+    walk.git_ignore(ignores)
+        .git_global(ignores)
+        .git_exclude(ignores)
+        .parents(ignores && in_repo(dir));
+    walk
+}
+
+/// The rest of the walk of a dir that is not a repo, though it has a `.git` (see [`walker`]):
+/// what is in `dirs`, which are in it
+fn walker_inside(dirs: &[PathBuf], show_hidden: bool, gitignore: bool) -> WalkBuilder {
+    let mut walk = WalkBuilder::from_iter(dirs);
+    set_up(&mut walk, show_hidden, gitignore);
+    walk.parents(false);
+    walk
+}
+
+/// See [`walker`]
+fn set_up(walk: &mut WalkBuilder, show_hidden: bool, gitignore: bool) {
     walk.hidden(!show_hidden)
         // only what git ignores, not the `.ignore` files of ripgrep
         .ignore(false)
         .git_ignore(gitignore)
         .git_global(gitignore)
         .git_exclude(gitignore)
-        .parents(gitignore)
         .filter_entry(move |item| !is_git_dir(item, gitignore));
-    walk
+}
+
+/// Whether `dir` is in a git repo: the closest dir it is in (or it) that has a `.git` is one
+fn in_repo(dir: &Path) -> bool {
+    let has_git = |dir: &&Path| dir.join(".git").exists() || dir.join(".jj").exists();
+    (dir.ancestors().find(has_git)).is_some_and(|root| !not_a_repo(root))
+}
+
+/// Whether `dir` has a `.git` that git does not take for a repo, as it has no `HEAD`: a dir that
+/// other programs left there (in a home dir)
+/// `ignore` takes any `.git` for one, and Jujutsu's `.jj`
+fn not_a_repo(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    git.is_dir() && git.join("HEAD").symlink_metadata().is_err() && !dir.join(".jj").exists()
 }
 
 /// Whether a walk leaves out `item` as git's own dir (git never shows it), if `gitignore`
@@ -1318,6 +1352,13 @@ impl Koil {
         );
         walk.max_depth(self.max_depth());
 
+        // what is in its dirs is walked after them, each by itself
+        let apart = gitignore && self.max_depth() != Some(1) && not_a_repo(&self.current_dir);
+        if apart {
+            walk.max_depth(Some(1));
+        }
+        let (entered, inside) = (Mutex::new(Vec::new()), AtomicBool::new(false));
+
         let prune = Prune::new(view);
         let (pattern, limits) = (self.pattern.as_ref(), self.limits);
         let kept = Mutex::new(Vec::new());
@@ -1336,6 +1377,8 @@ impl Koil {
                 return WalkState::Continue;
             }
             let is_dir = item.file_type().is_some_and(|t| t.is_dir());
+            let first = apart && !inside.load(Ordering::Relaxed);
+            let dir = (is_dir && first).then(|| item.path().to_path_buf());
             let (can_show, enters) = left_out.walks(&item, is_dir);
             let skip_inside =
                 is_dir && (!enters || prune.as_ref().is_some_and(|p| p.skips_inside(item.path())));
@@ -1365,20 +1408,33 @@ impl Koil {
                 *over_limit.lock().unwrap() = Some(error);
                 return WalkState::Quit;
             }
+            if let Some(dir) = dir.filter(|_| !skip_inside) {
+                entered.lock().unwrap().push(dir);
+            }
             match skip_inside {
                 true => WalkState::Skip,
                 false => WalkState::Continue,
             }
         };
-        if cfg!(target_os = "emscripten") {
-            let mut keeper = new();
-            walk_in_order(walk, gitignore, |item| visit(item, &mut keeper));
-            kept.lock().unwrap().push(keeper);
-        } else {
-            walk.build_parallel().run(|| {
-                let (visit, mut handed) = (&visit, Handed(Some(new()), &kept));
-                Box::new(move |item| visit(item, handed.0.as_mut().unwrap()))
-            });
+        let run = |walk: WalkBuilder| {
+            if cfg!(target_os = "emscripten") {
+                let mut keeper = new();
+                walk_in_order(walk, gitignore, |item| visit(item, &mut keeper));
+                kept.lock().unwrap().push(keeper);
+            } else {
+                walk.build_parallel().run(|| {
+                    let (visit, mut handed) = (&visit, Handed(Some(new()), &kept));
+                    Box::new(move |item| visit(item, handed.0.as_mut().unwrap()))
+                });
+            }
+        };
+        run(walk);
+        let dirs = std::mem::take(&mut *entered.lock().unwrap());
+        if apart && !dirs.is_empty() && over_limit.lock().unwrap().is_none() && !self.stopped() {
+            inside.store(true, Ordering::Relaxed);
+            let mut walk = walker_inside(&dirs, hidden || left_out.dots.is_some(), gitignore);
+            walk.max_depth(self.max_depth().map(|depth| depth - 1));
+            run(walk);
         }
 
         if let Some(error) = over_limit.into_inner().unwrap() {

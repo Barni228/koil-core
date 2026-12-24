@@ -3440,6 +3440,7 @@ fn gitignore_temp_dir(git: bool) -> tempfile::TempDir {
     let root = temp.path();
     if git {
         fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     }
     fs::create_dir(root.join("src")).unwrap();
     fs::create_dir(root.join("target")).unwrap();
@@ -3527,6 +3528,50 @@ fn test_gitignore_hides_git_dir() {
     };
     let koil = temp_koil(&temp, settings, "");
     assert_eq!(vec!["src/", ".gitignore", "file"], names(&koil));
+}
+
+/// A `.git` that is no repo (left there by other programs, as in a home dir) ignores nothing,
+/// but the repos in it do
+#[test]
+fn test_gitignore_leftover_git_dir() {
+    let temp = gitignore_temp_dir(false);
+    let root = temp.path();
+    for dir in [".git/other", "repo/.git", "repo/deep"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("repo/.git/HEAD"), "").unwrap();
+    fs::write(root.join("repo/.gitignore"), "*.tmp").unwrap();
+    for file in ["repo/deep/x.tmp", "repo/deep/x.log", "src/x.tmp"] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    let listed = |settings: Settings, location: &str| {
+        let mut names = names(&temp_koil(&temp, settings, location));
+        names.sort();
+        names
+    };
+    let all = ["a.log", "file", "repo/", "src/", "target/"];
+    assert_eq!(listed(gitignore(), ""), all);
+    // `.git` itself is never shown
+    let hidden = Settings {
+        show_hidden: true,
+        ..gitignore()
+    };
+    assert_eq!(listed(hidden, ".*"), [".gitignore"]);
+    let logs = ["a.log", "repo/deep/x.log", "src/debug.log"];
+    assert_eq!(listed(gitignore(), "**/*.log"), logs);
+    assert_eq!(listed(gitignore(), "*/*.tmp"), ["src/x.tmp"]);
+    assert_eq!(listed(gitignore(), "**/*.tmp"), ["src/x.tmp"]);
+    assert_eq!(listed(gitignore(), "*/*/*.log"), ["repo/deep/x.log"]);
+    // nor in what is in it
+    assert_eq!(
+        listed(gitignore(), "src"),
+        ["debug.log", "main.rs", "x.tmp"]
+    );
+    assert_eq!(listed(gitignore(), "src/**/*.log"), ["debug.log"]);
+    assert_eq!(listed(gitignore(), "repo/deep"), ["x.log"]);
+    let location = format!("{}/", inside(root, "").display());
+    let completed = Koil::default().complete(&location, &gitignore()).names;
+    assert_eq!(completed, ["repo/", "src/", "target/"]);
 }
 
 #[test]
