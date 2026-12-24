@@ -8,6 +8,10 @@ fn setup() -> (TempDir, Koil) {
     fs::write(temp.path().join("a"), "a").unwrap();
     fs::write(temp.path().join("b"), "b").unwrap();
     fs::create_dir(temp.path().join("d")).unwrap();
+    // `sync` tells them apart
+    for name in ["a", "b", "d"] {
+        test_sync::own_key(&temp.path().join(name));
+    }
     let mut koil = Koil::default();
     koil.open(temp.path()).unwrap();
     (temp, koil)

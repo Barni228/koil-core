@@ -29,7 +29,7 @@ fn mkdir(path: &Path) {
 /// Gives what was just made at `path` a creation time of its own on Windows, where that is its
 /// key (see `FileKey`): files made in the same tick of the clock get the same one, and then
 /// koil can not tell them apart, which a test that follows a move does not expect
-fn own_key(path: &Path) {
+pub(super) fn own_key(path: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
