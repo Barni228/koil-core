@@ -155,10 +155,9 @@ impl Find {
             words: Vec::new(),
             without: skip_words(names).collect(),
         };
-        // a name can have a new line in it, which `.` does not match
         match find.without.is_empty() {
-            true => "(?s:.*)".to_string(),
-            false => find.regex().strip_suffix(".*").unwrap().to_string() + "(?s:.*)",
+            true => ".*".to_string(),
+            false => find.regex(),
         }
     }
 

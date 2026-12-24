@@ -143,10 +143,11 @@ impl Pattern {
                 };
                 // checked as it was written first, so errors point at what user wrote
                 Regex::new(regex).map_err(invalid)?;
+                // a name can have a line break, which `.` is too then, as in a glob
                 let flags = if regex_ignores_case(regex) {
-                    "(?i)"
+                    "(?is)"
                 } else {
-                    ""
+                    "(?s)"
                 };
                 // the whole path must match
                 let whole = format!("{flags}^(?:{})$", expand_commas(&composed(regex)));

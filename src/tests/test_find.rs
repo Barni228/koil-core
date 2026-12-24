@@ -507,6 +507,24 @@ fn test_find_hidden() {
     );
 }
 
+/// A name with a line break is found as any, also what is in one, by words and by a regex
+#[cfg(unix)]
+#[test]
+fn test_find_line_breaks() {
+    let (_tmp, root) = dir_with(&["one\ntwo.txt", "d\ne/bob.txt", "skip\nped/two"]);
+    assert_eq!(found(&root, "two -skip*"), ["one\ntwo.txt"]);
+    assert_eq!(found(&root, "e/ bob"), ["d\ne/bob.txt"]);
+    assert_eq!(found(&root, "one*.txt"), ["one\ntwo.txt"]);
+    let mut koil = Koil::builder()
+        .settings(Settings {
+            regex: true,
+            ..Settings::default()
+        })
+        .build();
+    koil.open(root.join(".*txt")).unwrap();
+    assert_eq!(names_of(koil.listing()), ["d\ne/bob.txt", "one\ntwo.txt"]);
+}
+
 /// A hidden name in a hidden dir is found by a word for each, in order
 #[test]
 fn test_find_hidden_in_hidden() {
