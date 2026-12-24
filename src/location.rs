@@ -5,6 +5,7 @@ use crate::drives::{
     DRIVES, drive_names, drive_root, in_drives, is_drive_root, is_drives, starts_drive,
 };
 use crate::pattern::walker;
+use crate::spelling::composed;
 use crate::{Koil, Pattern, Settings, is_hidden, on_disk, shown_name};
 use std::collections::BTreeMap;
 use std::io;
@@ -484,8 +485,8 @@ impl Koil {
         // letter
         let ignore_case = !part.chars().any(char::is_uppercase);
         let as_matched = |name: &str| match ignore_case {
-            true => name.to_lowercase(),
-            false => name.to_string(),
+            true => composed(name).to_lowercase(),
+            false => composed(name).into_owned(),
         };
         let wanted = as_matched(&part);
         let matched: Vec<(String, &String, bool)> = (entries.iter())

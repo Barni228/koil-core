@@ -3,6 +3,7 @@
 
 use crate::drives::{is_drive_root, is_drives};
 use crate::find::Find;
+use crate::spelling::composed;
 use crate::sync::Seen;
 use crate::{GlobError, Koil, OpenError, OverLimit, Settings, SortBy, is_hidden};
 use fancy_regex::{Absent, Assertion, Expr, LookAround, Regex, RegexBuilder};
@@ -130,7 +131,7 @@ impl Pattern {
                     return Err(invalid(GlobError::PosixClass(name)));
                 }
                 let (rest, dirs_only) = split_slash(glob);
-                let compiled = glob_builder(rest)
+                let compiled = glob_builder(&composed(rest))
                     .build()
                     .map_err(|source| invalid(source.into()))?;
                 Ok(Matcher::Glob {
@@ -152,7 +153,7 @@ impl Pattern {
                     ""
                 };
                 // the whole path must match
-                let whole = format!("{flags}^(?:{})$", expand_commas(regex));
+                let whole = format!("{flags}^(?:{})$", expand_commas(&composed(regex)));
                 RegexMatcher::new(&whole)
                     .map(|regex| Matcher::Regex(regex.into()))
                     .map_err(invalid)
@@ -553,7 +554,8 @@ impl<'a> Loosener<'a> {
 }
 
 /// The text a pattern is matched against: `path` (relative to the base dir) with a `/` between
-/// its parts, and after it if it is a dir
+/// its parts, and after it if it is a dir, and its accents as they are typed (see [`composed`],
+/// which the pattern is too)
 pub(crate) fn match_text(path: &Path, is_dir: bool) -> String {
     let parts: Vec<_> = path
         .components()
@@ -562,6 +564,9 @@ pub(crate) fn match_text(path: &Path, is_dir: bool) -> String {
     let mut text = parts.join("/");
     if is_dir {
         text.push('/');
+    }
+    if let Cow::Owned(composed) = composed(&text) {
+        return composed;
     }
     text
 }
@@ -760,6 +765,7 @@ impl GlobParts {
     /// `None` if `glob` is not read here: its `{...}` stand for over [`MAX_EXPANDED`] globs,
     /// or a class has a `/` in it
     fn new(glob: &str) -> Option<GlobParts> {
+        let glob = &*composed(glob);
         let (rest, dirs_only) = split_slash(glob);
         let pieces = glob_pieces(rest)?;
         let globs = (expand_braces(&pieces, &mut 0, true)?.iter())
@@ -803,7 +809,7 @@ impl GlobParts {
     /// (an index) by any part but a `**`
     fn follow(&self, path: &Path, is_dir: bool, shut: Option<usize>) -> (bool, bool) {
         let mut names: Vec<String> = (path.components())
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .map(|c| composed(&c.as_os_str().to_string_lossy()).into_owned())
             .collect();
         if self.any_case {
             names = names.iter().map(|name| name.to_lowercase()).collect();

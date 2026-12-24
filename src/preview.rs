@@ -5,6 +5,7 @@
 use crate::find::Find;
 use crate::pattern::{BACKTRACK_LIMIT, Pattern, View, Walked, match_text};
 use crate::sort::{Metadata, OnDisk, SortBy};
+use crate::spelling::composed;
 use crate::sync::Seen;
 use crate::{Entry, Koil, Limits, OpenError, OverLimit, Place, Preview, Settings};
 use ignore::DirEntry;
@@ -32,7 +33,8 @@ pub struct FindIndex {
     ends: Vec<usize>,
     /// Which paths are links (a link to a dir is a dir in the listing)
     links: Vec<bool>,
-    /// The paths (relative to `dir`) whose text is not their name, as it is not Unicode
+    /// The paths (relative to `dir`) whose text is not their name, as it is not Unicode, or has
+    /// an accent apart from its letter
     lossy: HashMap<usize, PathBuf>,
 }
 
@@ -53,7 +55,7 @@ impl FindIndex {
 
     /// Adds `path` (relative to the dir), a dir if `is_dir` (not a link), a link if `is_link`
     fn push(&mut self, path: &Path, is_dir: bool, is_link: bool) {
-        if path.to_str().is_none() {
+        if (path.to_str()).is_none_or(|path| matches!(composed(path), Cow::Owned(_))) {
             self.lossy.insert(self.len(), path.to_path_buf());
         }
         self.text += &match_text(path, is_dir);

@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 /// How a filesystem tells names apart
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +161,17 @@ fn rule_in(_dir: &Path) -> Rule {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn rule_in(_dir: &Path) -> Rule {
     Rule::Exact
+}
+
+/// `text` with each accent in one character with its letter, as a keyboard types it (NFC)
+/// What user looks for and the names it is looked for in are matched so, as macOS' apps write a
+/// name with them apart (NFD), which looks the same; a frontend that matches names itself can too
+pub fn composed(text: &str) -> Cow<'_, str> {
+    // most names are, and nothing is made for them
+    match text.is_ascii() || unicode_normalization::is_nfc(text) {
+        true => Cow::Borrowed(text),
+        false => Cow::Owned(text.nfc().collect()),
+    }
 }
 
 /// `text` with each accent apart from its letter, where that is the same name

@@ -1,6 +1,8 @@
 //! Finding files and dirs by words in their paths, see [`Pattern::Find`](crate::Pattern::Find)
 
 use crate::location::escape_special;
+use crate::spelling::composed;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
@@ -32,7 +34,7 @@ impl Word {
     /// The name to leave out `name`, where a `*` is any text, and a `/` after it makes it only
     /// a dir's, `None` if it is empty
     fn name(name: &str) -> Option<Word> {
-        let text = name.trim_matches('/');
+        let text = composed(name.trim_matches('/'));
         (!text.is_empty()).then(|| Word {
             pieces: text.split('*').map(str::to_string).collect(),
             starts: false,
@@ -82,6 +84,7 @@ impl Find {
     /// yet), so a space, `-`, `*` or `/` in it is only that
     pub(crate) fn read(text: &str) -> Find {
         let mut find = Find::default();
+        let text = composed(text);
         let mut chars = text.chars().peekable();
         while chars.peek().is_some() {
             if chars.next_if(|c| c.is_whitespace()).is_some() {
@@ -241,9 +244,10 @@ impl Find {
     /// are, to show them, as byte ranges, in order and apart: each word's every match, also
     /// where another word is the one that found it, as a search shows them all. The text
     /// between a word's `*` is in the last name only; a word that starts with a `/` starts a
-    /// name. Case is ignored as the word ignores it
+    /// name. Case is ignored as the word ignores it, and an accent is with its letter, however
+    /// it is written
     pub(crate) fn marks(&self, path: &str) -> Vec<Range<usize>> {
-        let chars: Vec<(usize, char)> = path.char_indices().collect();
+        let chars = composed_chars(path);
         let at = |i: usize| chars.get(i).map_or(path.len(), |&(at, _)| at);
         // where the last name starts, as chars
         let name = (chars.iter().rposition(|&(_, c)| c == '/'))
@@ -266,8 +270,10 @@ impl Find {
                 let piece: Vec<char> = piece.chars().map(fold).collect();
                 let starts_name = |i: usize| i == 0 || chars[i - 1].1 == '/';
                 for i in from..(text.len() + 1).saturating_sub(piece.len()) {
-                    if text[i..i + piece.len()] == piece[..] && (!word.starts || starts_name(i)) {
-                        marks.push(at(i)..at(i + piece.len()));
+                    let mark = at(i)..at(i + piece.len());
+                    let is_word = text[i..i + piece.len()] == piece[..];
+                    if is_word && (!word.starts || starts_name(i)) && !mark.is_empty() {
+                        marks.push(mark);
                     }
                 }
             }
@@ -294,6 +300,7 @@ impl Find {
             return Rank::default();
         };
         let name = name.to_string_lossy();
+        let name = composed(&name);
         let dirs = parts;
         // of the words without a `*`, the last one's and the others' added up
         let (mut last, mut others) = (None, 0);
@@ -302,7 +309,7 @@ impl Find {
             let text = word.pieces[0].rsplit('/').next().unwrap_or_default();
             let in_dirs = || {
                 (dirs.clone())
-                    .filter_map(|dir| rank_in(&dir.to_string_lossy(), text))
+                    .filter_map(|dir| rank_in(&composed(&dir.to_string_lossy()), text))
                     .min()
             };
             let rank =
@@ -319,6 +326,33 @@ impl Find {
             },
         }
     }
+}
+
+/// The characters of `path` as [`composed`] has them, and where each is in it, in bytes: a letter
+/// and its accents are where the letter starts (what they make more than one of, where they end)
+fn composed_chars(path: &str) -> Vec<(usize, char)> {
+    if let Cow::Borrowed(_) = composed(path) {
+        return path.char_indices().collect();
+    }
+    let mut chars = Vec::new();
+    let mut start = 0;
+    while start < path.len() {
+        // what makes one with what is before it is in it
+        let ends = path[start..].char_indices().skip(1).map(|(i, _)| start + i);
+        let end = (ends.chain([path.len()])).find(|&end| {
+            let (part, rest) = (&path[start..end], &path[end..]);
+            rest.chars().next().is_none_or(|next| {
+                let apart = format!("{}{next}", composed(part));
+                composed(&format!("{part}{next}")) == apart
+            })
+        });
+        let end = end.unwrap_or(path.len());
+        for (i, c) in composed(&path[start..end]).chars().enumerate() {
+            chars.push((if i == 0 { start } else { end }, c));
+        }
+        start = end;
+    }
+    chars
 }
 
 /// How well a [`Find`] finds a path, the best is the least

@@ -46,6 +46,7 @@ pub use preview::{FindDir, FindIndex};
 pub use shown::shown_name;
 use sort::OnDisk;
 pub use sort::{Metadata, Sort, SortBy, disk_size};
+pub use spelling::composed;
 pub use sync::{Conflict, ConflictKind, Edit, Synced, Watched};
 
 /// A stable handle of a path that koil has seen

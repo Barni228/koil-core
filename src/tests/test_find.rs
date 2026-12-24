@@ -214,6 +214,86 @@ fn test_find_smart_case() {
     assert_eq!(found(&root, "c ÉTÉ"), ["c/ÉTÉ"]);
 }
 
+/// A name with its accents apart from their letters, as macOS' apps write one, is found as it is
+/// typed, and the other way round, by words, a glob and a regex
+#[test]
+fn test_find_accents() {
+    let apart =
+        |text: &str| -> String { text.replace('é', "e\u{301}").replace('が', "か\u{3099}") };
+    let names = ["caf\u{e9}/x", "\u{e9}t\u{e9}.txt", "\u{304c}.txt", "cafe"];
+    let files: Vec<String> = [
+        apart(names[0]),
+        apart(names[1]),
+        names[2].into(),
+        names[3].into(),
+    ]
+    .into();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let (_tmp, root) = dir_with(&files);
+    let index = |koil: &Koil| {
+        koil.find_index(&root, Settings::default(), Arc::default())
+            .unwrap()
+    };
+    for (words, file) in [
+        ("été", files[1]),
+        ("ÉTÉ", ""),
+        ("café/", "cafe\u{301}/"),
+        ("caf*é", "cafe\u{301}/"),
+        ("café x", files[0]),
+        ("*é*.txt", files[1]),
+        ("が", files[2]),
+    ] {
+        let expected: Vec<&str> = [file].into_iter().filter(|f| !f.is_empty()).collect();
+        for words in [words.to_string(), apart(words)] {
+            assert_eq!(found(&root, &words), expected, "{words}");
+            let koil = Koil::default();
+            let preview = koil
+                .preview_find_in(
+                    &index(&koil),
+                    &root,
+                    &words,
+                    Settings::default(),
+                    9,
+                    Arc::default(),
+                )
+                .unwrap();
+            assert_eq!(names_of(preview.entries), expected, "{words}");
+        }
+    }
+    let without = |skip: &str| {
+        let mut koil = Koil::default();
+        let settings = Settings {
+            find_skip: vec![skip.into()],
+            ..Settings::default()
+        };
+        koil.find_with(&root, "/x", settings).unwrap();
+        koil.listing().len()
+    };
+    assert_eq!([without("café"), without("cafe")], [0, 1]);
+    for (regex, pattern) in [
+        (false, "*té*"),
+        (false, "[é]*.txt"),
+        (true, "[é]t.*"),
+        (true, "ét.\\.txt"),
+    ] {
+        let settings = Settings {
+            regex,
+            ..Settings::default()
+        };
+        for pattern in [pattern.to_string(), apart(pattern)] {
+            let mut koil = Koil::default();
+            koil.open_with(root.join(&pattern), settings.clone())
+                .unwrap();
+            assert_eq!(names_of(koil.listing()), [files[1]], "{pattern}");
+        }
+    }
+    let completion = Koil::default().complete(
+        &format!("{}/caf\u{e9}", with_slashes(&root).display()),
+        &Settings::default(),
+    );
+    assert_eq!(completion.names, ["cafe\u{301}/"]);
+}
+
 #[test]
 fn test_find_skip() {
     let (_tmp, root) = dir_with(&[
@@ -319,6 +399,9 @@ fn test_find_marks() {
     // overlapping ones together, in order
     assert_eq!(marked("ab bc", "xabcx"), ["abc"]);
     assert_eq!(marked("éb", "aÉBé"), ["ÉB"]);
+    // an accent apart from its letter is with it, and what else there is where it was
+    assert_eq!(marked("fé x", "cafe\u{301} x\u{301}y"), ["fe\u{301}", "x"]);
+    assert_eq!(marked("e", "e\u{301}e"), ["e"]);
     // a whole name's text only in the last name, and a word's start at a name's
     assert_eq!(marked("koil *.rs", "a.rs/koil.rs"), ["koil", ".rs"]);
     assert_eq!(marked("*.rs", "a.rs/"), [".rs"]);
