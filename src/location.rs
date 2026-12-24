@@ -5,7 +5,7 @@ use crate::drives::{
     DRIVES, drive_names, drive_root, in_drives, is_drive_root, is_drives, starts_drive,
 };
 use crate::pattern::walker;
-use crate::{Koil, Pattern, Settings, is_hidden, on_disk};
+use crate::{Koil, Pattern, Settings, is_hidden, on_disk, shown_name};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -412,7 +412,7 @@ impl Koil {
     /// to complete it like a shell: the dirs its last part (after its last `/`) can be the
     /// start of, in the dir before that part, read like [`Koil::read_location`] reads it (with
     /// [`Settings::regex`] of `settings`), or in [`Koil::current_dir`] if it has no `/`
-    /// They are the dirs on disk, without hidden ones unless [`Settings::show_hidden`] is on
+    /// They are the dirs on disk, as [`shown_name`] shows them, without hidden ones unless [`Settings::show_hidden`] is on
     /// or the part starts with a `.`, and without ignored ones if
     /// [`Settings::respect_gitignore`] is on, the dirs that are new in the diff (which
     /// [`Koil::open`] can open), and `..` for a part that is `.` or `..`
@@ -537,8 +537,8 @@ impl Koil {
             .filter_map(|item| {
                 let is_dir = item.path().is_dir();
                 let shown = is_dir || files && item.path().is_file();
-                let name = item.file_name().to_str().filter(|_| shown)?;
-                Some((name.to_string(), is_dir))
+                item.file_name().to_str().filter(|_| shown)?;
+                Some((shown_name(Path::new(item.file_name())), is_dir))
             })
             .collect();
         let afters = self.diff.with_id.values().flat_map(|(_, afters)| afters);
@@ -564,9 +564,13 @@ impl Koil {
 
     /// `path` (relative to [`Koil::current_dir`], see [`Koil::joined`]) as an absolute path,
     /// if it is a dir
+    /// Also written as it is shown (see [`shown_name`](crate::shown_name))
     fn dir_at(&self, path: &Path) -> Option<PathBuf> {
-        let path = resolve(&self.joined(path)).ok()?;
-        self.is_dir(&path).then_some(path)
+        let dir = |path: PathBuf| {
+            let path = resolve(&path).ok()?;
+            self.is_dir(&path).then_some(path)
+        };
+        dir(self.joined(path)).or_else(|| dir(self.path_shown(path)?))
     }
 
     /// `path` (relative to [`Koil::current_dir`], see [`Koil::joined`]) as an absolute path,

@@ -28,6 +28,7 @@ mod pattern;
 mod planner;
 mod preview;
 mod serde_path;
+mod shown;
 mod sort;
 mod spelling;
 mod sync;
@@ -41,6 +42,7 @@ pub use error::{
 pub use location::{Completion, Location};
 pub use pattern::{Limits, Pattern};
 pub use preview::{FindDir, FindIndex};
+pub use shown::shown_name;
 use sort::OnDisk;
 pub use sort::{Metadata, Sort, SortBy, disk_size};
 pub use sync::{Conflict, ConflictKind, Edit, Synced, Watched};
@@ -1327,35 +1329,6 @@ impl Koil {
             Some(id) => self.path_of(id) != Some(self.path_at(&entry.name).as_path()),
         }
     }
-
-    /// `entry` as a frontend reads it back from a listing it showed as text, which can not
-    /// show a name that is not Unicode (only on Linux, or a malformed name on Windows) but as
-    /// `to_string_lossy` does, with `�`: each part of its name that is how the part of its ID's
-    /// path in the same place from the end is shown, is that part, so a line user did not
-    /// change is not read as a rename (`a�` is the `a\xff` it shows), nor one moved elsewhere
-    /// (`dir/a�`)
-    pub fn read_shown(&self, mut entry: Entry) -> Entry {
-        let Some(path) = entry.id.and_then(|id| self.path_of(id)) else {
-            return entry;
-        };
-        // almost every path
-        if path.to_str().is_some() {
-            return entry;
-        }
-        let mut parts: Vec<&OsStr> = entry.name.components().map(|c| c.as_os_str()).collect();
-        let mut shown = false;
-        for (part, real) in parts.iter_mut().rev().zip(path.components().rev()) {
-            let real = real.as_os_str();
-            if real.to_str().is_none() && part.to_str() == Some(&real.to_string_lossy()) {
-                *part = real;
-                shown = true;
-            }
-        }
-        if shown {
-            entry.name = parts.iter().collect();
-        }
-        entry
-    }
 }
 
 // Private functions
@@ -2162,8 +2135,13 @@ impl Koil {
             if into_itself {
                 error(EntryErrorKind::IntoItself(name()));
             }
+            // it has that name already (a folder's `Icon\r` on macOS), so it can keep it
+            let kept = (index.and_then(|index| self.ids[index].file_name()))
+                .filter(|name| path.file_name() == Some(name));
             for problem in self.new_names(&path).flat_map(names::check) {
                 match problem {
+                    names::Problem::Error(EntryErrorKind::ControlCharacter { name, .. })
+                        if kept.is_some_and(|kept| kept == name.as_str()) => {}
                     names::Problem::Error(kind) => error(kind),
                     names::Problem::Warning(kind) => {
                         warnings.push(EntryWarning { entry: i, kind });

@@ -67,5 +67,6 @@ mod test_find;
 mod test_koil;
 mod test_names;
 mod test_planner;
+mod test_shown;
 mod test_sort;
 mod test_sync;
