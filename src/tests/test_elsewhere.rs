@@ -256,3 +256,116 @@ fn test_untouched() {
         );
     }
 }
+
+/// A listing of the dir `d`, which is deleted, with what was changed in it before: `a` renamed
+/// to `z`, and a new file `new`
+fn setup_deleted() -> (TempDir, Koil, Vec<Entry>) {
+    let (temp, mut koil) = setup();
+    for name in ["d/a", "d/b"] {
+        fs::write(temp.path().join(name), name).unwrap();
+        test_sync::own_key(&temp.path().join(name));
+    }
+    koil.open("d").unwrap();
+    let changed = [
+        with_id(id(&koil, "a"), "z"),
+        keep(&koil, "b"),
+        without_id("new"),
+    ];
+    koil.update(&changed).unwrap();
+    koil.open("..").unwrap();
+    let rest = [keep(&koil, "a"), keep(&koil, "b")];
+    koil.update(&rest).unwrap();
+    koil.open("d").unwrap();
+    koil.forget_elsewhere();
+    assert_eq!(0, koil.keep_elsewhere());
+    let listing = koil.listing();
+    assert_eq!(3, listing.len());
+    (temp, koil, listing)
+}
+
+/// What was in a deleted dir's listing, and was taken out of it, can come back, as user's undo
+/// has it: it was refused, as what is new there is, and nothing else left the listing
+#[test]
+fn test_back_in_a_deleted_dir() {
+    let (_temp, mut koil, listing) = setup_deleted();
+    let changes = pending(&koil);
+    assert_eq!(3, changes.len(), "{changes:?}");
+    for left in 0..8 {
+        let some: Vec<Entry> = (listing.iter().enumerate())
+            .filter(|(i, _)| left & (1 << i) != 0)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        koil.update(&some).unwrap();
+        koil.update(&listing).unwrap();
+        assert_eq!(changes, pending(&koil), "after {some:?}");
+        assert_eq!(listing, koil.listing());
+    }
+    // but nothing else, nor what was there under another name
+    let b = listing
+        .iter()
+        .position(|entry| entry.name == Path::new("b"));
+    let b = b.unwrap();
+    let mut renamed = listing.clone();
+    renamed[b].name = "c".into();
+    let mut more = listing.clone();
+    more.push(without_id("other"));
+    let dir = with_slashes(koil.current_dir());
+    for (entry, listing) in [(3, more), (b, renamed)] {
+        let error = (entry, EntryErrorKind::IntoDeleted(dir.clone()));
+        let refused = koil.update(&listing).unwrap_err().errors;
+        let refused: Vec<_> = refused.into_iter().map(|e| (e.entry, e.kind)).collect();
+        assert_eq!(vec![error], refused);
+    }
+}
+
+/// So can what was in a listing that something was moved out of, which goes back to what was
+/// pending elsewhere then
+#[test]
+fn test_back_elsewhere_in_a_deleted_dir() {
+    let (_temp, mut koil, _) = setup_deleted();
+    koil.open("..").unwrap();
+    koil.open("*/*").unwrap();
+    koil.forget_elsewhere();
+    assert_eq!(0, koil.keep_elsewhere());
+    let (listing, changes) = (koil.listing(), pending(&koil));
+    assert_eq!(3, listing.len());
+    let mut moved = listing.clone();
+    let b = listing.iter().position(|e| e.name == Path::new("d/b"));
+    moved[b.unwrap()].name = "out".into();
+    koil.update(&moved).unwrap();
+    assert_eq!(1, koil.keep_elsewhere());
+    koil.back_elsewhere(0);
+    koil.update(&listing).unwrap();
+    assert_eq!(changes, pending(&koil));
+}
+
+/// It follows what is renamed on disk, and an apply that is undone has it again
+#[test]
+fn test_back_in_a_deleted_dir_after_more() {
+    let (temp, mut koil, listing) = setup_deleted();
+    let without_new: Vec<Entry> = (listing.iter())
+        .filter(|entry| entry.name != Path::new("new"))
+        .cloned()
+        .collect();
+    koil.update(&without_new).unwrap();
+    // applied and undone, with all that was pending
+    let kept = koil.pending();
+    let kept = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+    let rename: Vec<Action> = (koil.changes().into_iter())
+        .map(|change| change.action)
+        .filter(|action| matches!(action, Action::Rename(..)))
+        .collect();
+    assert_eq!(1, rename.len());
+    koil.apply_only(&rename, &[]).unwrap();
+    let applied = koil.history().last().unwrap().clone();
+    koil.unapply(&applied, kept, &[]).unwrap();
+    let mut again = koil.clone();
+    again.update(&listing).unwrap();
+    assert_eq!(listing, again.listing());
+    // and renamed by another program
+    fs::rename(temp.path().join("d"), temp.path().join("e")).unwrap();
+    koil.sync(&without_new).unwrap();
+    assert!(koil.current_dir().ends_with("e"));
+    koil.update(&listing).unwrap();
+    assert_eq!(listing, koil.listing());
+}

@@ -2,6 +2,7 @@
 //! it (see [`Koil::preview`]), and a dir walked once, to show what words being typed find in it
 //! at each key without walking it again ([`FindIndex`])
 
+use crate::diff::Diff;
 use crate::find::Find;
 use crate::pattern::{BACKTRACK_LIMIT, Pattern, View, Walked, match_text};
 use crate::sort::{Metadata, OnDisk, SortBy};
@@ -263,6 +264,7 @@ impl Koil {
             pattern: self.pattern.clone(),
             diff: self.diff.clone(),
             elsewhere: Vec::new(),
+            taken_out: Diff::default(),
             undo: Vec::new(),
             seen: HashMap::new(),
             dirs_seen: Vec::new(),

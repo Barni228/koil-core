@@ -321,6 +321,9 @@ pub struct Pending {
     diff: Diff,
     /// What [`Koil::keep_elsewhere`] kept until then
     elsewhere: Vec<Diff>,
+    /// What was taken out of deleted dirs until then, see [`Koil::keep_taken_out`]
+    #[serde(default)]
+    taken_out: Diff,
 }
 
 /// An apply of [`Koil::history`], as [`Koil::undo_only`] can revert it, see
@@ -429,6 +432,11 @@ pub struct Koil {
     #[serde(skip)]
     /// What was pending elsewhere than in the open listing, see [`Koil::keep_elsewhere`]
     elsewhere: Vec<Diff>,
+
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
+    /// What was taken out of deleted dirs, and can come back, see [`Koil::keep_taken_out`]
+    taken_out: Diff,
 
     #[builder(default, setter(skip))]
     #[serde(default)]
@@ -1232,6 +1240,7 @@ impl Koil {
         Pending {
             diff: self.diff.clone(),
             elsewhere: self.elsewhere.clone(),
+            taken_out: self.taken_out.clone(),
         }
     }
 
@@ -1267,6 +1276,7 @@ impl Koil {
         if result.is_ok() {
             self.diff = pending.diff;
             self.elsewhere = pending.elsewhere;
+            self.taken_out = pending.taken_out;
         } else {
             let mut left = std::mem::take(&mut self.diff);
             left.after_undo(ran.iter().map(|(step, was_dir)| (step, *was_dir)));
@@ -2195,11 +2205,12 @@ impl Koil {
             }
             let way = outcome.way(&path);
             // what was there already is shown, though the dir was deleted since in the listing
-            // it is in: as an error, no key would leave this one
-            let written_before = match index {
-                Some(index) => (old.with_id.get(&index)).is_some_and(|c| c.1.contains(&path)),
-                None => old.without_id.contains_key(&path),
-            };
+            // it is in: as an error, no key would leave this one; also once it was taken out,
+            // as user's undo brings it back
+            let written_before = [&old, &self.taken_out].iter().any(|diff| match index {
+                Some(index) => (diff.with_id.get(&index)).is_some_and(|c| c.1.contains(&path)),
+                None => diff.without_id.contains_key(&path),
+            });
             if let Some(dir) = way.deleted
                 && !written_before
             {
@@ -2233,6 +2244,7 @@ impl Koil {
         }
 
         self.drop_dirs_there();
+        self.keep_taken_out(&old);
         errors.sort_by_key(|e| e.entry);
         warnings.sort_by_key(|w| w.entry);
         match errors.is_empty() {

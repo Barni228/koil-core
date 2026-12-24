@@ -5,7 +5,7 @@ use crate::Koil;
 use crate::diff::Diff;
 use crate::pattern::View;
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl Koil {
     /// Keep the changes that are pending elsewhere than in the open listing (in other listings,
@@ -35,7 +35,8 @@ impl Koil {
     /// [`Koil::update`] reads
     pub fn back_elsewhere(&mut self, kept: usize) {
         if let Some(kept) = self.elsewhere.get(kept) {
-            self.diff = kept.clone();
+            let old = std::mem::replace(&mut self.diff, kept.clone());
+            self.keep_taken_out(&old);
         }
     }
 
@@ -43,6 +44,50 @@ impl Koil {
     /// come back in the place of
     pub fn forget_elsewhere(&mut self) {
         self.elsewhere.clear();
+        self.taken_out = Diff::default();
+    }
+
+    /// Keep what `old`, the diff until now, has in a dir that is deleted and the diff does not
+    /// have anymore: user's undo can bring it back, and [`Koil::update`] then takes it, as when
+    /// it was still there. What is new in such a dir is an error, which it was too, so a
+    /// listing that user's undo gave back could not be read, nor left
+    pub(crate) fn keep_taken_out(&mut self, old: &Diff) {
+        // no dir is deleted: almost every update
+        let deletes = |diff: &Diff| diff.with_id.values().any(|(_, afters)| afters.is_empty());
+        if !deletes(old) && !deletes(&self.diff) {
+            return;
+        }
+        let has = |index: &usize, path: &PathBuf| {
+            (self.diff.with_id.get(index)).is_some_and(|(_, afters)| afters.contains(path))
+        };
+        let with_id: Vec<(usize, &PathBuf, &PathBuf)> = (old.with_id.iter())
+            .flat_map(|(&index, (before, afters))| afters.iter().map(move |p| (index, before, p)))
+            .filter(|(index, _, path)| !has(index, path))
+            .collect();
+        let without_id: Vec<(&PathBuf, bool)> = (old.without_id.iter())
+            .filter(|(path, _)| !self.diff.without_id.contains_key(*path))
+            .map(|(path, is_dir)| (path, *is_dir))
+            .collect();
+        if with_id.is_empty() && without_id.is_empty() {
+            return;
+        }
+        // what the open listing deletes is only in the old one, where back_elsewhere left it out
+        let outcomes = [old.outcome(), self.diff.outcome()];
+        let in_deleted = |path: &Path| outcomes.iter().any(|o| o.way(path).deleted.is_some());
+        for (index, before, path) in with_id {
+            if in_deleted(path) {
+                let kept = self.taken_out.with_id.entry(index);
+                let (_, afters) = kept.or_insert_with(|| (before.clone(), Vec::new()));
+                if !afters.contains(path) {
+                    afters.push(path.clone());
+                }
+            }
+        }
+        for (path, is_dir) in without_id {
+            if in_deleted(path) {
+                self.taken_out.without_id.insert(path.clone(), is_dir);
+            }
+        }
     }
 
     /// The changes made in other listings, or in this one as names that it does not show (like

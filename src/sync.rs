@@ -1,6 +1,7 @@
 //! Following what changes on disk while koil has a dir open, see [`Koil::sync`]
 
 use crate::apply::Undo;
+use crate::diff::Diff;
 use crate::pattern::{LeftOut, Prune, View};
 use crate::{
     Entry, Id, Koil, Metadata, Settings, SortBy, Warning, on_disk, rebase, to_id, with_slashes,
@@ -530,9 +531,16 @@ impl Koil {
         })
     }
 
+    /// The diff, and what is kept of those before it for user's undo
+    fn diffs_mut(&mut self) -> impl Iterator<Item = &mut Diff> {
+        [&mut self.diff, &mut self.taken_out]
+            .into_iter()
+            .chain(&mut self.elsewhere)
+    }
+
     /// Take the change of `index` back, also where [`Koil::keep_elsewhere`] kept it
     fn forget_change(&mut self, index: usize) {
-        for diff in std::iter::once(&mut self.diff).chain(&mut self.elsewhere) {
+        for diff in self.diffs_mut() {
             diff.with_id.remove(&index);
         }
     }
@@ -707,7 +715,7 @@ impl Koil {
         for (dir, _) in &mut self.dirs_seen {
             follow(dir);
         }
-        for diff in std::iter::once(&mut self.diff).chain(&mut self.elsewhere) {
+        for diff in self.diffs_mut() {
             for (before, afters) in diff.with_id.values_mut() {
                 follow(before);
                 afters.iter_mut().for_each(follow);
