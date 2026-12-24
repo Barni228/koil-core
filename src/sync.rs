@@ -675,7 +675,9 @@ impl Koil {
 
     /// `from` was renamed or moved to `to` on disk: every path koil keeps that is `from` or
     /// inside it follows it there (the IDs, the open dir, the changes, and the steps of undo),
-    /// but an ID whose new path another ID has already
+    /// but an ID whose new path another ID has already, and the steps before an apply of the
+    /// history that did it (another koil's, whose history a frontend shares): undoing that one
+    /// puts it back at `from`, where those before it have it
     /// `from` is the path of the ID `index`, if it is one: if that was a file, no other ID can
     /// be inside it, so they are not all looked at (a thousand files renamed at once took a
     /// second)
@@ -716,10 +718,14 @@ impl Koil {
                 diff.without_id.insert(path, is_dir);
             }
         }
-        for applied in &mut self.undo {
+        let undoes =
+            |step: &Undo| matches!(step, Undo::Rename(at, back) if at == to && back == from);
+        let by = (self.undo.iter()).rposition(|applied| applied.steps.iter().any(undoes));
+        let after = &mut self.undo[by.map_or(0, |i| i + 1)..];
+        for applied in after.iter_mut() {
             follow(&mut applied.dir);
         }
-        let steps = self.undo.iter_mut().flat_map(|applied| &mut applied.steps);
+        let steps = after.iter_mut().flat_map(|applied| &mut applied.steps);
         steps.flat_map(Undo::paths_mut).for_each(follow);
     }
 

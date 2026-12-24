@@ -656,3 +656,43 @@ fn test_sync_follows_applied() {
     let steps = vec![Undo::Rename(root.join("z"), root.join("b"))];
     assert_eq!(steps, koil.history()[0].steps);
 }
+
+/// What another koil applied, whose history this one has, is no rename by something else: the
+/// applies before it are undone after it is
+#[test]
+fn test_undo_after_another_koils_apply() {
+    let (_tmp, root) = setup();
+    let mut koil = open(&root);
+    let mut other = open(&root);
+    let a = id(&koil, "a");
+    let renamed = |koil: &Koil, from: &str, to: &str| -> Vec<Entry> {
+        (koil.listing().into_iter())
+            .map(|entry| match entry.name == Path::new(from) {
+                true => with_id(entry.id.unwrap(), to),
+                false => entry,
+            })
+            .collect()
+    };
+    let entries = renamed(&koil, "a", "a1");
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    other.set_history(koil.history().to_vec());
+    let entries = other.listing();
+    other.sync(&entries).unwrap();
+    let entries = renamed(&other, "a1", "a2");
+    other.update(&entries).unwrap();
+    other.apply().unwrap();
+    koil.set_history(other.history().to_vec());
+    let entries = koil.listing();
+    koil.sync(&entries).unwrap();
+    assert_eq!(other.history(), koil.history());
+    // but what something else renamed after both is followed by both
+    fs::rename(root.join("b"), root.join("b1")).unwrap();
+    koil.sync(&koil.listing()).unwrap();
+    let blocked = koil.undoable().unwrap();
+    assert!(blocked.iter().all(|undoable| undoable.blocked.is_none()));
+    koil.undo().unwrap();
+    koil.undo().unwrap();
+    assert!(root.join("a").exists() && koil.history().is_empty());
+    assert!(koil.path_of(a).is_some());
+}
