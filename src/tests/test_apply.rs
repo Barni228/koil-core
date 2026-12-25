@@ -1980,6 +1980,64 @@ fn test_copy_keeps_what_is_with_a_dir() {
     assert_eq!(kept, has("moved"));
 }
 
+/// What is read-only is moved to another drive on Windows, where a read-only dir can not be
+/// removed (one with an icon of its own is one), and stays so: the copy was made, and the source
+/// emptied, but for its dirs
+#[cfg(windows)]
+#[test]
+fn test_move_across_of_what_is_read_only() {
+    let temp = test_temp_dir();
+    let root = temp.path();
+    let parts = ["", "sub", "sub/y"];
+    let read_only = |path: &Path| path.metadata().unwrap().permissions().readonly();
+    for part in parts {
+        let path = root.join("dir").join(part);
+        let mut permissions = path.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+    let before = snapshot(&root.join("dir"));
+    crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap();
+    assert!(!root.join("dir").exists());
+    assert_eq!(before, snapshot(&root.join("moved")));
+    for part in parts {
+        assert!(read_only(&root.join("moved").join(part)), "{part}");
+    }
+
+    // and is as it was if it can not be removed, as it is open, not to be deleted
+    let y = root.join("moved/sub/y");
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut open = fs::OpenOptions::new();
+        open.read(true).share_mode(1).open(&y).unwrap()
+    };
+    crate::apply::delete_for_good(&root.join("moved/sub")).unwrap_err();
+    drop(held);
+    assert!(read_only(&root.join("moved/sub")) && read_only(&y));
+    crate::apply::delete_for_good(&root.join("moved")).unwrap();
+}
+
+/// A move across of a dir with something open in it changes nothing on Windows: what was not open
+/// was removed from it, and the copy stayed
+#[cfg(windows)]
+#[test]
+fn test_move_across_of_a_dir_that_is_in_use() {
+    let temp = test_temp_dir();
+    let before = snapshot(temp.path());
+    let (dir, moved) = (temp.path().join("dir"), temp.path().join("moved"));
+    let held = fs::File::open(dir.join("sub/y")).unwrap();
+    let error = crate::apply::move_across(&dir, &moved).unwrap_err();
+    assert!(!error.to_string().contains("was copied"), "{error}");
+    assert_eq!(before, snapshot(temp.path()));
+    drop(held);
+    // also one with as long a name as one can be
+    let long = temp.path().join("n".repeat(255));
+    crate::apply::move_across(&dir, &long).unwrap();
+    assert!(!dir.exists() && long.join("sub/y").exists());
+    crate::apply::move_across(&long, &moved).unwrap();
+    assert!(!long.exists() && moved.join("sub/y").exists());
+}
+
 /// A move across that can remove nothing of what it copied leaves no copy, also of a locked file,
 /// whose copy is locked too
 #[cfg(target_os = "macos")]

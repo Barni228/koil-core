@@ -651,11 +651,12 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 /// Move `src` to `dst` by copying it there, as it is (see [`copy`]), and then removing it, for
 /// good, as `mv` does to another filesystem
 /// If it can not be copied, what was copied is removed, and `src` stays as it was; so it does
-/// if nothing of it can be removed (it is on a disk that can only be read)
+/// if nothing of it can be removed (it is on a disk that can only be read, or on Windows,
+/// something in it is open)
 pub(crate) fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
     copy_whole(src, dst, true)?;
     let mut removed = false;
-    let Err(err) = remove(src, &mut removed) else {
+    let Err(err) = remove_source(src, &mut removed) else {
         return Ok(());
     };
     // all of it is still there, so the copy goes instead
@@ -672,11 +673,60 @@ pub(crate) fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
     ))
 }
 
+/// [`remove`] `src`, which was copied, but on Windows a dir is moved out of the way first, next to
+/// where it is, which Windows refuses while anything in it is open: nothing is gone then, where
+/// removing it took away what was not open, up to what was
+fn remove_source(src: &Path, removed: &mut bool) -> io::Result<()> {
+    #[cfg(windows)]
+    if src.symlink_metadata()?.is_dir()
+        && let Some(name) = src.file_name()
+    {
+        let mut hidden = std::ffi::OsString::from(".");
+        // where that is not longer than a name can be
+        if name.len() + ".".len() + ".koil-moved".len() <= crate::names::MAX_NAME_BYTES {
+            hidden.push(name);
+            hidden.push(".");
+        }
+        hidden.push("koil-moved");
+        let away = src.with_file_name(hidden);
+        retry(|| rename_to_free(src, &away), in_use)?;
+        // something in it that can not be removed, or was opened since
+        return remove(&away, removed).inspect_err(|_| {
+            let _ = rename_to_free(&away, src);
+        });
+    }
+    remove(src, removed)
+}
+
 /// Remove what is at `path` for good: a dir with everything in it, and a link itself
 /// Sets `removed` once anything is gone
-/// Each file and dir is retried while Windows refuses it (see [`retry`])
+/// Each file and dir is retried while Windows refuses it (see [`retry`]), and what is read-only
+/// is not while it is removed, as Windows does not remove such a dir (nor a file, but on NTFS)
 fn remove(path: &Path, removed: &mut bool) -> io::Result<()> {
-    let file_type = path.symlink_metadata()?.file_type();
+    let meta = path.symlink_metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_READONLY, SetFileAttributesW,
+        };
+        let attributes = meta.file_attributes();
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            let name = crate::recycle::wide(crate::recycle::as_written(path).as_os_str());
+            // SAFETY: `name` ends with a 0; of a link, it sets those of the link itself
+            let set = |attributes| unsafe { SetFileAttributesW(name.as_ptr(), attributes) };
+            set(attributes & !FILE_ATTRIBUTE_READONLY);
+            return remove_writable(path, &meta, removed).inspect_err(|_| {
+                set(attributes);
+            });
+        }
+    }
+    remove_writable(path, &meta, removed)
+}
+
+/// [`remove`] what is at `path`, with `meta`, and not read-only on Windows
+fn remove_writable(path: &Path, meta: &fs::Metadata, removed: &mut bool) -> io::Result<()> {
+    let file_type = meta.file_type();
     if file_type.is_dir() {
         for item in fs::read_dir(path)? {
             // gone already: on a share, macOS removes the `._` file of a file's extended
