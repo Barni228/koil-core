@@ -1,6 +1,7 @@
 //! These tests change a real temp dir, and move deleted paths to the system trash
 
 use super::*;
+use crate::apply::leave_home;
 use std::collections::BTreeMap;
 use tempfile::TempDir;
 
@@ -2645,4 +2646,24 @@ fn test_messages() {
     let error = OpenError::from(limit.clone());
     assert_eq!(limit.to_string(), error.to_string());
     assert!(std::error::Error::source(&error).is_none());
+}
+
+/// On the web, the home dir and what it is in stay where they are, and all else can go
+#[test]
+fn test_leave_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home/web_user");
+    fs::create_dir_all(home.join("dir")).unwrap();
+    fs::create_dir(temp.path().join("tmp")).unwrap();
+    fs::write(temp.path().join("home/file"), "").unwrap();
+    let error = |path: &str| {
+        let left = leave_home(&temp.path().join(path), &home);
+        left.map_err(|e| e.to_string()).err()
+    };
+    let stays = Some(format!("`{}` has to stay where it is", shown(&home)));
+    assert_eq!(["home", "home/web_user"].map(error), [stays.clone(), stays]);
+    assert_eq!(
+        ["tmp", "home/file", "home/web_user/dir", "none"].map(error),
+        [None, None, None, None]
+    );
 }

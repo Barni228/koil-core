@@ -552,6 +552,10 @@ fn in_use(err: &io::Error) -> bool {
 /// Retried while Windows refuses it (see [`retry`]), and `dst` is checked before each try, as
 /// `fs::rename` replaces a file there, which may have come while it waited
 pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "emscripten")]
+    if let Some(home) = std::env::home_dir() {
+        leave_home(src, &home)?;
+    }
     let renamed = retry(
         || {
             // on case insensitive filesystems `a -> A` sees `A` as taken, but it is `a` itself
@@ -567,6 +571,21 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => move_across(src, dst),
         result => result,
     }
+}
+
+/// Fails if `src` is the home dir `home`, or a dir it is in, which on the web can not go
+/// anywhere: it is a file system of its own there, which the browser keeps by its path, so once
+/// a dir above it was renamed, all that was in it was gone from what is kept
+/// Built everywhere, so it is tested, but only the web uses it
+#[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
+pub(crate) fn leave_home(src: &Path, home: &Path) -> io::Result<()> {
+    if src != home && !inside(src, home) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("`{}` has to stay where it is", shown(home)),
+    ))
 }
 
 /// Rename `src` to `dst`, where nothing is: if something came there since that was checked (it
