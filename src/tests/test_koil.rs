@@ -535,6 +535,8 @@ fn test_invalid_names_fail() {
     // `\` is a separator there too, and `C:` a drive
     if cfg!(windows) {
         names.extend([r"..\A", r"\A", r"a\.\b", "C:A", "C:/A"]);
+        // in the middle too, where it would take the place of all before it
+        names.extend(["a/C:/b", "a/C:b", r"a\C:", "file:///C:/dir/A"]);
     }
     for name in names {
         assert_eq!(

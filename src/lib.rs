@@ -2493,14 +2493,17 @@ fn undo_needs(step_needs: &[Vec<Vec<(usize, usize)>>]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// `name` as a path relative to the listing's dir, `None` if it is empty, absolute (or
-/// starts with a drive, like `C:A` on Windows), or has a `.` or `..` part
+/// `name` as a path relative to the listing's dir, `None` if it is empty, absolute, or has a
+/// `.` or `..` part, or one that starts with a drive, like `C:A` on Windows
 /// Name can have `/` inside, like `dir/A` (and `\` on Windows, where it is a separator too)
 fn relative_path(name: &Path) -> Option<PathBuf> {
     let raw = name.to_string_lossy();
     // `Path::components` ignores `.` in the middle of a path, so check the raw parts
     let dots = raw.split(is_separator).any(|p| p == "." || p == "..");
-    let drive = matches!(name.components().next(), Some(Component::Prefix(_)));
+    // In the middle it is a name to `components` (`dir/C:/A`), but joined it would take the place
+    // of all before it: `C:A`, in the dir the program runs in
+    let starts_drive = |p| matches!(Path::new(p).components().next(), Some(Component::Prefix(_)));
+    let drive = raw.split(is_separator).any(starts_drive);
     if raw.is_empty() || name.has_root() || drive || dots {
         return None;
     }
