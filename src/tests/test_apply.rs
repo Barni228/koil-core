@@ -905,13 +905,13 @@ fn test_web_trash_emptied() {
     let (id, stamp) = home::trash(&trash, &a).unwrap();
     fs::remove_dir_all(&trash).unwrap();
     fs::write(&a, "other").unwrap();
-    let (other, _) = home::trash(&trash, &a).unwrap();
+    let (other, its) = home::trash(&trash, &a).unwrap();
     assert_eq!(id, other);
-    // trashed in the same second here, so its time is made another
+    // most likely trashed in the same second here, so its time is made another
     let info = trash.join("info/a.trashinfo");
     let later = fs::read_to_string(&info)
         .unwrap()
-        .replace(&stamp, "2001-02-03T04:05:06");
+        .replace(&its, "2001-02-03T04:05:06");
     fs::write(&info, later).unwrap();
     assert!(!home::has(&id, Some(&stamp)));
     assert!(home::has(&id, Some("2001-02-03T04:05:06")));
