@@ -30,15 +30,16 @@ pub struct Trashed {
 }
 
 /// Whether what is at `path` can be moved to the trash: not where its volume has none, like a
-/// network share (SMB, on macOS and Windows) or, on Windows, a removable drive. There, trashing
-/// fails on macOS, and Windows' shell deletes it for good, so [`trash`] refuses it, and koil
-/// deletes it for good only where user says so (the `for_good` of
-/// [`Koil::apply_only`](crate::Koil::apply_only) and the undos). A path that is not there yet is
-/// told by the closest dir it would be in
+/// network share (SMB, on macOS and Windows) or, on Windows, a removable drive, nor what its
+/// trash does not take. [`trash`] refuses it, and koil deletes it for good only where user says
+/// so (the `for_good` of [`Koil::apply_only`](crate::Koil::apply_only) and the undos). A path
+/// that is not there yet is told by the closest dir it would be in
 /// macOS asks `NSFileManager` for the trash of its volume, which makes it if nothing was
-/// trashed there yet, Windows goes by its drive's type (only a fixed one has a recycle bin);
-/// the freedesktop trash (Linux) has one on every volume, or fails to trash without deleting
-/// anything, and so does the web's
+/// trashed there yet. On Windows only a fixed drive has a recycle bin, which user can turn off,
+/// and it takes nothing larger than it may hold, no path of 260 characters or more, and no name
+/// that only a `\\?\` path can have (`x.`, `aux`), so for a dir each file in it is asked its
+/// size (see `recycle.rs`). The freedesktop trash (Linux) has one on every volume, or fails to
+/// trash without deleting anything, and so does the web's
 pub fn has_trash(path: &Path) -> bool {
     #[cfg(test)]
     if no_trash_here(path) {
@@ -66,26 +67,27 @@ fn no_trash_here(path: &Path) -> bool {
 pub(crate) fn no_trash(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        format!(
-            "`{}` can't go to the trash, as its folder has none",
-            shown(path)
-        ),
+        format!("`{}` can't go to the trash", shown(path)),
     )
 }
 
 /// The closest of `path` and the dirs it is in that is there, which tells where it would be
 #[cfg_attr(not(windows), allow(dead_code))]
-fn closest_there(path: &Path) -> &Path {
+pub(crate) fn closest_there(path: &Path) -> &Path {
     (path.ancestors())
         .find(|p| !p.as_os_str().is_empty() && on_disk(p))
         .unwrap_or(path)
 }
 
 /// Move `path` to the trash
-/// Refused where there is none (see [`has_trash`]), before anything is tried: Windows' shell
-/// would delete it for good
+/// Refused where there is none, before anything is tried, and what else can not go there (see
+/// [`has_trash`]) by the system
 pub fn trash(path: &Path) -> io::Result<Trashed> {
-    if !has_trash(path) {
+    #[cfg(test)]
+    if no_trash_here(path) {
+        return Err(no_trash(path));
+    }
+    if !platform::has_bin(path) {
         return Err(no_trash(path));
     }
     let (id, stamp) = platform::trash(path)?;
@@ -153,6 +155,8 @@ mod platform {
             )
             .is_ok()
     }
+
+    pub(super) use has_trash as has_bin;
 
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid path");
@@ -222,6 +226,8 @@ mod platform {
         true
     }
 
+    pub(super) use has_trash as has_bin;
+
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         let (id, stamp) = home::trash(&home::dir()?, path)?;
         Ok((id, Some(stamp)))
@@ -261,50 +267,24 @@ mod platform {
     )
 ))]
 mod platform {
-    use super::{Trashed, not_in_trash};
+    use super::{Trashed, no_trash, not_in_trash};
     use crate::apply::retry;
     use crate::on_disk;
     use std::cell::OnceCell;
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
     use std::{fs, io};
     use trash::TrashItem;
-    use trash::os_limited::{list, restore_all};
+    use trash::os_limited::list;
 
     /// When the item was trashed ([`TrashItem::time_deleted`]): one trashed later at its `id`
     /// (the freedesktop trash names its info file after the item) was trashed at another time
     pub(crate) type Stamp = i64;
 
-    /// Whether the drive of `path` has a recycle bin: only a fixed one does, not a network
-    /// share (a mapped drive, or `\\server\share`), a removable drive, a CD or a RAM disk,
-    /// where Windows' shell deletes for good what it is asked to recycle
-    /// The drive is the volume `path` is on (a volume mounted in a dir of another counts);
-    /// a share is told by its path alone, so one that does not answer is not waited on
     #[cfg(windows)]
-    pub fn has_trash(path: &Path) -> bool {
-        use std::os::windows::ffi::OsStrExt;
-        use std::path::{Component, Prefix};
-        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
-        const DRIVE_FIXED: u32 = 3;
-        match path.components().next() {
-            Some(Component::Prefix(prefix)) => match prefix.kind() {
-                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
-                // `\\server\share`, `\\?\UNC\server\share`, or a device
-                _ => return false,
-            },
-            // relative: on the current dir's drive
-            _ => return std::env::current_dir().is_ok_and(|dir| has_trash(&dir.join(path))),
-        }
-        let wide: Vec<u16> = (super::closest_there(path).as_os_str().encode_wide())
-            .chain([0])
-            .collect();
-        let mut root = [0u16; 1024];
-        // SAFETY: `wide` ends with a 0, and `root` is as long as said
-        let found = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), 1024) };
-        // SAFETY: `GetVolumePathNameW` ended `root` with a 0
-        found != 0 && unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED
-    }
+    pub(super) use crate::recycle::{has_bin, takes as has_trash};
 
     /// The freedesktop trash has one on every volume (the home trash, or one at its top
     /// dir), and fails without deleting anything where it can not make it
@@ -312,14 +292,21 @@ mod platform {
     pub fn has_trash(_path: &Path) -> bool {
         true
     }
+    #[cfg(not(windows))]
+    pub(super) use has_trash as has_bin;
 
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         // before it is trashed, while its parent can still be canonicalized the same way
         let parent = canonical_parent(path)?;
         let numbers = file_numbers(path).ok();
-        // while it is still there, as what was aborted moved nothing
-        retry(|| trash::delete(path), |err| refused(err) && on_disk(path))
-            .map_err(io::Error::other)?;
+        let start = SystemTime::now();
+        // while it is still there, as what was refused moved nothing
+        retry(|| trash::delete(path), |err| refused(err) && on_disk(path)).map_err(|err| {
+            match not_taken(&err) {
+                true => no_trash(path),
+                false => io::Error::other(err),
+            }
+        })?;
         // the item that came from `path` and is the file that was there, as the trash gives
         // those trashed within a second the same time; or the newest, if that can't be told
         // (a trash on another disk, which it was copied to)
@@ -328,6 +315,7 @@ mod platform {
             .into_iter()
             .filter(|item| {
                 Some(item.name.as_os_str()) == path.file_name()
+                    && trashed_since(item, start)
                     && fs::canonicalize(&item.original_parent).is_ok_and(|p| p == parent)
             })
             .max_by_key(|item| {
@@ -344,8 +332,26 @@ mod platform {
             .into_iter()
             .find(|item| item.id == trashed.id.as_os_str() && same(stamp(item), trashed))
             .ok_or_else(|| not_in_trash(trashed))?;
+        #[cfg(windows)]
+        return retry(
+            || crate::recycle::put_back(Path::new(&item.id), &trashed.original),
+            crate::apply::in_use,
+        );
         // what is at its path then is never overwritten: `restore_all` fails on it
-        retry(|| restore_all([item.clone()]), refused).map_err(io::Error::other)
+        #[cfg(not(windows))]
+        trash::os_limited::restore_all([item]).map_err(io::Error::other)
+    }
+
+    /// Whether `item` was trashed after `start`, or that can't be told: what was there before
+    /// is never what was just trashed, which undoing would then bring back in its place
+    /// Only on Windows, as the freedesktop trash keeps the local time, which can be ambiguous
+    fn trashed_since(item: &TrashItem, start: SystemTime) -> bool {
+        let start = start.duration_since(SystemTime::UNIX_EPOCH);
+        // in whole seconds, and what sets it may have another clock (a disk's, to 2 s)
+        cfg!(not(windows))
+            || start.map_or(true, |start| {
+                item.time_deleted + 2 >= start.as_secs() as i64
+            })
     }
 
     /// Where `item` itself is in the trash: at its ID on Windows, while the freedesktop
@@ -387,9 +393,29 @@ mod platform {
         }
     }
 
+    /// Whether Windows' shell says the recycle bin does not take what it was given, which stays
+    /// where it is (see `recycle.rs`, which tells most of it before)
+    #[cfg(windows)]
+    fn not_taken(err: &trash::Error) -> bool {
+        const NOT_TAKEN: [u32; 5] = [
+            0x8027_0036, // COPYENGINE_E_RECYCLE_FORCE_NUKE: the bin is turned off
+            0x8027_0037, // COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
+            0x8027_0038, // COPYENGINE_E_RECYCLE_PATH_TOO_LONG
+            0x8027_003A, // COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+            0x8007_007B, // ERROR_INVALID_NAME: `trash` does not give the shell such a path
+        ];
+        matches!(err, trash::Error::Os { code, .. } if NOT_TAKEN.contains(&(*code as u32)))
+    }
+
+    /// The freedesktop trash takes anything (see [`has_trash`])
+    #[cfg(not(windows))]
+    fn not_taken(_: &trash::Error) -> bool {
+        false
+    }
+
     /// Whether Windows' shell refused to trash or restore something for now, as another
     /// program has it, or something in it, open (see [`retry`]): the copy engine's errors for
-    /// that, and Windows' own, or a trash only said to be aborted, which is all it says then
+    /// that, and Windows' own, or one only said to be aborted
     #[cfg(windows)]
     fn refused(err: &trash::Error) -> bool {
         const IN_USE: [u32; 7] = [

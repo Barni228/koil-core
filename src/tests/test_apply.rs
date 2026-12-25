@@ -2240,10 +2240,7 @@ fn test_retry_while_open() {
 
     let held = hold(&moved.join("sub/y"), SHARE_ALL);
     let refused = ::trash::delete(&moved).unwrap_err();
-    assert!(
-        matches!(refused, ::trash::Error::Unknown { .. }),
-        "{refused}"
-    );
+    assert!(matches!(refused, ::trash::Error::Os { .. }), "{refused}");
     let trashed = Action::DeleteDir(moved.clone()).run().unwrap();
     held.join().unwrap();
     assert!(!moved.exists());
@@ -2582,6 +2579,220 @@ fn test_no_recycle_bin_on_shares() {
     assert!(!has_trash(Path::new(r"\\nowhere-koil\share\x")));
     assert!(!has_trash(Path::new(r"\\?\UNC\nowhere-koil\share\x")));
     assert!(has_trash(&std::env::temp_dir()));
+}
+
+/// What is deleted in `dir`, all that is in it, as an apply that is not let delete it for good
+/// has it: refused before anything runs, and still there, also when each is trashed alone;
+/// and gone once it may be
+#[cfg(windows)]
+fn check_refused_by_the_bin(dir: &Path) {
+    let mut koil = Koil::default();
+    koil.open(dir).unwrap();
+    let before = snapshot(dir);
+    assert!(!before.is_empty());
+    koil.update(&[]).unwrap();
+    let all = all_changes(&koil);
+    let for_good: Vec<PathBuf> = (all.iter())
+        .filter_map(|a| Some(a.deletes_for_good()?.to_path_buf()))
+        .collect();
+    assert_eq!(all.len(), for_good.len(), "{all:?}");
+    let result = koil.apply();
+    assert!(matches!(result, Err(KoilError::NoTrash(_))), "{result:?}");
+    for action in &all {
+        let error = action.run().unwrap_err();
+        assert_eq!(io::ErrorKind::Unsupported, error.kind(), "{error}");
+    }
+    assert_eq!(before, snapshot(dir));
+
+    koil.apply_only(&all, &for_good).unwrap();
+    assert!(snapshot(dir).is_empty());
+}
+
+/// The permissions of what is at `path`, and in it, as text
+#[cfg(windows)]
+fn permissions(path: &Path) -> String {
+    let said = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/t")
+        .output()
+        .unwrap();
+    assert!(said.status.success(), "{said:?}");
+    String::from_utf8_lossy(&said.stdout).into_owned()
+}
+
+/// What comes back from Windows' bin has the permissions it had, which the shell takes away as it
+/// trashes it: those its dir gives it, also in a dir, and its own
+#[cfg(windows)]
+#[test]
+fn test_undo_delete_keeps_permissions() {
+    let temp = test_temp_dir();
+    let root = temp.path();
+    let set = |path: &Path, how: &[&str]| {
+        let done = (std::process::Command::new("icacls").arg(path).args(how))
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    // everyone, by its number, as its name is in the system's language
+    set(root, &["/grant", "*S-1-1-0:(OI)(CI)R"]);
+    set(&root.join("b"), &["/inheritance:d", "/remove", "*S-1-1-0"]);
+    let before = permissions(root);
+    for name in ["a", "b", "dir"] {
+        let undo = Action::DeleteFile(root.join(name)).run().unwrap().unwrap();
+        undo.run().unwrap();
+        assert_eq!(before, permissions(root), "{name}");
+    }
+}
+
+/// Windows' bin takes no path of 260 characters or more, but by the short names a drive can keep:
+/// its shell deleted those for good, unasked, and koil said it failed. Where it takes one, it
+/// comes back, which the shell can not do
+#[cfg(windows)]
+#[test]
+fn test_recycle_bin_and_long_paths() {
+    use crate::trash::has_trash;
+    // a drive without short names, for the other half of this
+    let temp = match std::env::var_os("KOIL_TEST_NO_BIN") {
+        Some(dir) => tempfile::tempdir_in(dir).unwrap(),
+        None => test_temp_dir(),
+    };
+    let root = fs::canonicalize(temp.path()).unwrap();
+    // without the `\\?\` before it
+    let len = |path: &Path| path.as_os_str().len() - 4;
+    let long = root.join("d".repeat(199 - len(&root))).join("e".repeat(50));
+    fs::create_dir_all(long.join("dir")).unwrap();
+    let (longest, dir) = (long.join("seven.t"), long.join("dir"));
+    fs::write(&longest, "longest").unwrap();
+    fs::write(dir.join("in it is longer"), "longer").unwrap();
+    assert_eq!(259, len(&longest));
+
+    // it takes those, and a dir with longer paths in it
+    for path in [&longest, &dir] {
+        assert!(has_trash(path), "{path:?}");
+        let undo = Action::DeleteFile(path.clone()).run().unwrap().unwrap();
+        assert!(!path.exists());
+        undo.run().unwrap();
+        assert!(path.exists());
+    }
+    assert!(has_trash(&long));
+    fs::remove_file(&longest).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+
+    fs::write(long.join("eight.tx"), "eight").unwrap();
+    assert_eq!(260, len(&long.join("eight.tx")));
+    fs::create_dir(long.join("a dir as long")).unwrap();
+    fs::write(long.join("a dir as long/in"), "in").unwrap();
+    if !has_trash(&long.join("eight.tx")) {
+        return check_refused_by_the_bin(&long);
+    }
+    let before = snapshot(&long);
+    let mut koil = Koil::default();
+    koil.open(&long).unwrap();
+    koil.update(&[]).unwrap();
+    koil.apply().unwrap();
+    assert!(snapshot(&long).is_empty());
+    koil.undo().unwrap();
+    assert_eq!(before, snapshot(&long));
+}
+
+/// Nor a name that Windows' shell can not be given: it reads `x.` as `x`, and `aux` as a device
+#[cfg(windows)]
+#[test]
+fn test_no_recycle_bin_for_names_the_shell_reads_otherwise() {
+    use crate::trash::has_trash;
+    let temp = test_temp_dir();
+    let dir = temp.path().join("odd");
+    fs::create_dir(&dir).unwrap();
+    // only a `\\?\` path can have them
+    let as_written = fs::canonicalize(&dir).unwrap();
+    for name in ["x", "x.", "aux", "nul.txt"] {
+        fs::write(as_written.join(name), name).unwrap();
+    }
+    for name in ["x.", "x ", "aux", "nul.txt", "Com1.log", "dir./x", "con/x"] {
+        assert!(!has_trash(&dir.join(name)), "{name}");
+    }
+    for name in ["x", "auxiliary", "a.aux", "com", ".x", "x.y", "dir/x"] {
+        assert!(has_trash(&dir.join(name)), "{name}");
+    }
+    for name in ["x.", "aux"] {
+        let error = Action::DeleteFile(as_written.join(name)).run().unwrap_err();
+        assert_eq!(io::ErrorKind::Unsupported, error.kind(), "{error}");
+    }
+    let names = || -> Vec<_> {
+        let items = fs::read_dir(&as_written).unwrap();
+        let mut names: Vec<_> = items.map(|item| item.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(["aux", "nul.txt", "x", "x."].as_slice(), names());
+
+    // for good it is that one, not the one Windows reads its path as
+    for name in ["aux", "nul.txt"] {
+        fs::remove_file(as_written.join(name)).unwrap();
+    }
+    let mut koil = Koil::default();
+    koil.open(&dir).unwrap();
+    koil.update(&[keep(&koil, "x")]).unwrap();
+    let all = all_changes(&koil);
+    let dotted = koil.current_dir().join("x.");
+    let deleting: Vec<&Path> = all.iter().filter_map(Action::deletes_for_good).collect();
+    assert_eq!(vec![dotted.as_path()], deleting);
+    koil.apply_only(&all, std::slice::from_ref(&dotted))
+        .unwrap();
+    assert_eq!(["x"].as_slice(), names());
+}
+
+/// How much a bin may hold until user sets it, as Windows wrote it for disks of these sizes
+#[cfg(windows)]
+#[test]
+fn test_default_capacity_of_the_recycle_bin() {
+    use crate::recycle::default_capacity;
+    let sizes = [
+        (104_853_504, 9),
+        (314_568_704, 29),
+        (532_676_608, 50),
+        (1_073_737_728, 102),
+        (10_737_414_144, 1_023),
+        (1_000_169_668_608, 49_739),
+    ];
+    for (size, most) in sizes {
+        assert_eq!(most, default_capacity(size), "{size}");
+    }
+}
+
+/// Nor anything on a drive whose bin is turned off, or what is larger than it may hold: in the
+/// dir `KOIL_TEST_NO_BIN` names, on such a drive (what is made there has 40 MB, twice). Without
+/// it nothing is tested
+#[cfg(windows)]
+#[test]
+fn test_no_recycle_bin_where_it_is_off_or_small() {
+    let Some(dir) = std::env::var_os("KOIL_TEST_NO_BIN") else {
+        return;
+    };
+    let temp = tempfile::tempdir_in(dir).unwrap();
+    fs::create_dir(temp.path().join("dir")).unwrap();
+    for (name, len) in [("large", 40), ("dir/1", 20), ("dir/2", 20)] {
+        let file = fs::File::create(temp.path().join(name)).unwrap();
+        file.set_len(len * 1_000_000).unwrap();
+    }
+    check_refused_by_the_bin(temp.path());
+}
+
+/// The trash names a file as Explorer shows it, without an extension it hides (always a
+/// shortcut's, and by default each it knows), so what was trashed was not found there: the
+/// apply failed on it, and it could not be undone
+#[cfg(windows)]
+#[test]
+fn test_trash_a_file_whose_extension_is_hidden() {
+    let temp = test_temp_dir();
+    for name in ["short.lnk", "web.url", "notes.txt"] {
+        let path = temp.path().join(name);
+        fs::write(&path, name).unwrap();
+        let undo = Action::DeleteFile(path.clone()).run().unwrap().unwrap();
+        assert!(!path.exists());
+        undo.run().unwrap();
+        assert_eq!(name, fs::read_to_string(&path).unwrap());
+    }
 }
 
 /// A frontend copies what no listing showed, by the IDs it gives it

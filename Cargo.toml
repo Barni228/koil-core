@@ -42,7 +42,8 @@ regex-automata = { version = "0.4.13", default-features = false, features = [
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-trash = "5.2.9"
+# from 5.4.1 it leaves what Windows' bin does not take, which it deleted for good
+trash = "5.4.2"
 typed-builder = "0.23.2"
 # an accent as one character with its letter, or as one of its own, which macOS' apps write
 unicode-normalization = "0.1.26"
@@ -67,8 +68,15 @@ libc = "0.2"
 # tells if two paths are the same file, as a name that only differs in case can be
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0"
-# the space a file takes on disk (`disk_size`)
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# the space a file takes on disk (`disk_size`), what the recycle bin takes, and the permissions of
+# what comes back from it (`recycle.rs`)
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

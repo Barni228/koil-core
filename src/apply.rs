@@ -270,7 +270,10 @@ impl<'a> ForGood<'a> {
 
 /// Delete what is at `path` for good, where there is no trash (see [`trash::has_trash`]) and
 /// user said so: a dir with everything in it, a link itself
+/// On Windows by its path as it is written: `x.` there, not `x`, which Windows reads it as
 pub(crate) fn delete_for_good(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let path = &crate::recycle::as_written(path);
     remove(path, &mut false)
 }
 
@@ -299,13 +302,10 @@ impl Blocked {
             Blocked::Taken(p) => format!("`{}` already exists", show(p)),
             Blocked::NotInTrash(p) => format!("`{}` is no longer in the trash", show(p)),
             Blocked::DeletedForGood(p) => format!(
-                "`{}` was deleted for good, as its folder had no trash",
+                "`{}` was deleted for good, as it couldn't go to the trash",
                 show(p)
             ),
-            Blocked::NoTrash(p) => format!(
-                "`{}` can't go to the trash, as its folder has none",
-                show(p)
-            ),
+            Blocked::NoTrash(p) => format!("`{}` can't go to the trash", show(p)),
         }
     }
 }
@@ -543,7 +543,7 @@ pub(crate) fn retry<T, E>(
 /// (see [`retry`]): `ERROR_ACCESS_DENIED` (a dir with something open in it),
 /// `ERROR_SHARING_VIOLATION` (a file open by a program that does not let it be renamed, a dir
 /// that is a program's current dir), or `ERROR_LOCK_VIOLATION`
-fn in_use(err: &io::Error) -> bool {
+pub(crate) fn in_use(err: &io::Error) -> bool {
     cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 

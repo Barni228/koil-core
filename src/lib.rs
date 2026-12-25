@@ -28,6 +28,8 @@ mod names;
 mod pattern;
 mod planner;
 mod preview;
+#[cfg(windows)]
+mod recycle;
 mod serde_path;
 mod shown;
 mod sort;
@@ -1502,9 +1504,11 @@ impl Koil {
                     undo,
                 });
             }
-            let ran = match action.deletes_for_good() {
-                Some(path) if for_good.allows(path) => {
-                    apply::delete_for_good(path).map(|()| Some(Undo::Lost(path.to_path_buf())))
+            let ran = match action {
+                Action::DeleteFile(path) | Action::DeleteDir(path)
+                    if for_good.allows(path) && !trash::has_trash(path) =>
+                {
+                    apply::delete_for_good(path).map(|()| Some(Undo::Lost(path.clone())))
                 }
                 _ => action.run(),
             };
@@ -1580,8 +1584,10 @@ impl Koil {
                         step: step.clone(),
                     });
                 }
-                let undone = match step.deletes_for_good() {
-                    Some(path) if for_good.allows(path) => apply::delete_for_good(path),
+                let undone = match step {
+                    Undo::Trash(path) if for_good.allows(path) && !trash::has_trash(path) => {
+                        apply::delete_for_good(path)
+                    }
                     _ => step.run(),
                 };
                 if let Err(source) = undone {
@@ -2403,7 +2409,7 @@ fn to_id(index: usize) -> Id {
 
 /// Fails with [`KoilError::NoTrash`] if one of `actions` deletes what has no trash to go to
 /// (see [`Action::deletes_for_good`]), and `for_good` does not allow it to be deleted for good,
-/// so nothing runs: Windows' shell would delete it for good, and macOS fail on it halfway
+/// so nothing runs: the system would fail on it halfway
 fn can_delete(actions: &[Action], for_good: &ForGood) -> Result<(), KoilError> {
     let refused = (actions.iter())
         .filter_map(Action::deletes_for_good)
