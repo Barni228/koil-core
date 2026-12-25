@@ -370,6 +370,30 @@ fn test_undo_what_was_made_in_a_dir_that_moves() {
     assert_eq!(before, snapshot(temp.path()));
 }
 
+/// Items trashed from one path within a second, which the trash gives the same time, are each
+/// restored as themselves
+#[test]
+fn test_trash_same_path_within_a_second() {
+    let temp = tempfile::tempdir().unwrap();
+    let (file, dir) = (temp.path().join("file"), temp.path().join("dir"));
+    let trashed: Vec<_> = (0..5)
+        .map(|i| {
+            fs::write(&file, i.to_string()).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(i.to_string()), "").unwrap();
+            [&file, &dir].map(|path| crate::trash::trash(path).unwrap())
+        })
+        .collect();
+    for (i, [a_file, a_dir]) in trashed.iter().enumerate() {
+        crate::trash::restore(a_file).unwrap();
+        crate::trash::restore(a_dir).unwrap();
+        assert_eq!(i.to_string(), fs::read_to_string(&file).unwrap());
+        assert!(dir.join(i.to_string()).exists(), "{i}: {a_dir:?}");
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A dir is made with those it is in, if they were deleted meanwhile, and undone with them
 #[test]
 fn test_undo_new_dir_in_one_that_is_gone() {

@@ -316,10 +316,13 @@ mod platform {
     pub fn trash(path: &Path) -> io::Result<(PathBuf, Option<Stamp>)> {
         // before it is trashed, while its parent can still be canonicalized the same way
         let parent = canonical_parent(path)?;
+        let numbers = file_numbers(path).ok();
         // while it is still there, as what was aborted moved nothing
         retry(|| trash::delete(path), |err| refused(err) && on_disk(path))
             .map_err(io::Error::other)?;
-        // the newest item that came from `path`, which must be the one just trashed
+        // the item that came from `path` and is the file that was there, as the trash gives
+        // those trashed within a second the same time; or the newest, if that can't be told
+        // (a trash on another disk, which it was copied to)
         let items = list().map_err(io::Error::other)?;
         items
             .into_iter()
@@ -327,7 +330,10 @@ mod platform {
                 Some(item.name.as_os_str()) == path.file_name()
                     && fs::canonicalize(&item.original_parent).is_ok_and(|p| p == parent)
             })
-            .max_by_key(|item| item.time_deleted)
+            .max_by_key(|item| {
+                let is_it = numbers.is_some() && file_numbers(&in_trash(item)).ok() == numbers;
+                (is_it, item.time_deleted)
+            })
             .map(|item| (PathBuf::from(&item.id), stamp(&item)))
             .ok_or_else(|| io::Error::other("Can't find the trashed item in the trash"))
     }
@@ -340,6 +346,45 @@ mod platform {
             .ok_or_else(|| not_in_trash(trashed))?;
         // what is at its path then is never overwritten: `restore_all` fails on it
         retry(|| restore_all([item.clone()]), refused).map_err(io::Error::other)
+    }
+
+    /// Where `item` itself is in the trash: at its ID on Windows, while the freedesktop
+    /// trash's is its info file (`info/<its name>.trashinfo`), and it is in `files`
+    fn in_trash(item: &TrashItem) -> PathBuf {
+        let id = Path::new(&item.id);
+        if cfg!(windows) {
+            return id.to_path_buf();
+        }
+        let trash = id.parent().and_then(Path::parent).unwrap_or(Path::new(""));
+        trash.join("files").join(id.file_stem().unwrap_or_default())
+    }
+
+    /// The numbers that tell what is at `path` (a link itself) apart from any other file as
+    /// long as it is there, which moving it on its disk keeps: its device and inode
+    #[cfg(not(windows))]
+    fn file_numbers(path: &Path) -> io::Result<(u64, u64)> {
+        crate::apply::file_id(path)
+    }
+
+    /// Its volume's serial and its file index; not a [`FileId`](crate::apply::FileId), which
+    /// keeps the file open, while it is to be trashed
+    #[cfg(windows)]
+    fn file_numbers(path: &Path) -> io::Result<(u64, u64)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = crate::apply::open_itself(path)?;
+        // SAFETY: all zeros is a valid `BY_HANDLE_FILE_INFORMATION` (numbers)
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open while `file` is
+        match unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok((
+                u64::from(info.dwVolumeSerialNumber),
+                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            )),
+        }
     }
 
     /// Whether Windows' shell refused to trash or restore something for now, as another
