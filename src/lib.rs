@@ -23,6 +23,8 @@ mod drives;
 mod elsewhere;
 mod error;
 mod find;
+#[cfg(windows)]
+mod junction;
 mod location;
 mod names;
 mod pattern;

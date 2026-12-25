@@ -2017,6 +2017,73 @@ fn test_move_across_of_what_is_read_only() {
     crate::apply::delete_for_good(&root.join("moved")).unwrap();
 }
 
+/// A junction is copied and moved to another drive as one on Windows, also in a dir, and to a dir
+/// that is gone; it takes no right, as a symbolic link does, which failed with nothing said of it
+#[cfg(windows)]
+#[test]
+fn test_copy_a_junction() {
+    let temp = test_temp_dir();
+    let root = temp.path();
+    let junction = |at: &str, to: &str| {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([root.join(at), root.join(to)])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    };
+    fs::create_dir(root.join("gone")).unwrap();
+    junction("dir\\in", "dir\\sub");
+    junction("dir\\broken", "gone");
+    fs::remove_dir(root.join("gone")).unwrap();
+    let goes_to = |path: &str| fs::read_link(root.join(path)).unwrap();
+    let links = ["in", "broken"].map(|name| goes_to(&format!("dir/{name}")));
+
+    Action::Copy(root.join("dir"), root.join("copy"))
+        .run()
+        .unwrap();
+    assert_eq!(
+        links,
+        ["in", "broken"].map(|name| goes_to(&format!("copy/{name}")))
+    );
+    assert_eq!("y", fs::read_to_string(root.join("copy/in/y")).unwrap());
+    crate::apply::move_across(&root.join("dir/in"), &root.join("moved")).unwrap();
+    assert_eq!(links[0], goes_to("moved"));
+    // and never what it goes to
+    assert!(root.join("dir/sub/y").exists() && !root.join("dir/in").exists());
+}
+
+/// Where a symbolic link can not be made (without an admin or developer mode), a link to a file
+/// is copied as the file, and any other says why it can not be
+#[cfg(windows)]
+#[test]
+fn test_copy_a_link_without_the_right_to() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let temp = test_temp_dir();
+    // where a link can be made there is nothing to test, and else there is no link to copy, but
+    // in the dir `KOIL_TEST_LINKS` names, which an admin put `filelink`, `dirlink` and `broken` in
+    let Some(links) = std::env::var_os("KOIL_TEST_LINKS").map(PathBuf::from) else {
+        return;
+    };
+    assert!(symlink_file("a", temp.path().join("link")).is_err());
+    assert!(symlink_dir("dir", temp.path().join("link")).is_err());
+    let copy = |name: &str| Action::Copy(links.join(name), temp.path().join("copy")).run();
+    copy("filelink").unwrap();
+    let copied = temp.path().join("copy");
+    assert!(copied.symlink_metadata().unwrap().is_file());
+    fs::remove_file(&copied).unwrap();
+    for name in ["dirlink", "broken"] {
+        let error = copy(name).unwrap_err();
+        assert_eq!(io::ErrorKind::PermissionDenied, error.kind());
+        let said = error.to_string();
+        assert!(
+            said.contains(name) && said.contains("developer mode"),
+            "{said}"
+        );
+        assert!(!copied.exists());
+    }
+}
+
 /// A move across of a dir with something open in it changes nothing on Windows: what was not open
 /// was removed from it, and the copy stayed
 #[cfg(windows)]

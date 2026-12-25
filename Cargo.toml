@@ -69,13 +69,16 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0"
 # the space a file takes on disk (`disk_size`), what the recycle bin takes, and the permissions of
-# what comes back from it (`recycle.rs`)
+# what comes back from it (`recycle.rs`), and to make a junction (`junction.rs`)
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_Registry",
+    "Win32_System_SystemServices",
 ] }
 
 [dev-dependencies]

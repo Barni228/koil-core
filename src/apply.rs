@@ -957,14 +957,28 @@ fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+    if crate::junction::copy(src, dst)? {
+        return Ok(());
+    }
     let target = fs::read_link(src)?;
     let linked = match src.symlink_metadata()?.file_type().is_symlink_dir() {
         true => symlink_dir(&target, dst),
         false => symlink_file(&target, dst),
     };
-    // making a link takes a privilege (or developer mode) there; without it, what a link to
-    // a file points to is copied
-    linked.or_else(|_| fs::copy(src, dst).map(|_| ()))
+    // making one takes a privilege (or developer mode) there; without it, what a link to a file
+    // points to is copied
+    linked.or_else(|err| match src.is_file() {
+        true => fs::copy(src, dst).map(|_| ()),
+        false if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => {
+            let why = format!(
+                "`{}` is a link, which only an admin can make, or anyone in developer mode",
+                shown(src)
+            );
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, why))
+        }
+        false => Err(err),
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
