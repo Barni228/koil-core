@@ -3,6 +3,7 @@
 
 use crate::Koil;
 use crate::diff::Diff;
+use crate::disk;
 use crate::pattern::View;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ impl Koil {
     /// They follow what [`Koil::sync`] finds, and are forgotten by what applies or undoes
     /// changes (but [`Koil::unapply`] has those of its [`Pending`](crate::Pending) again)
     pub fn keep_elsewhere(&mut self) -> usize {
-        let now = self.diff_elsewhere(&self.view());
+        let now = disk::once(|| self.diff_elsewhere(&self.view()));
         if let Some(kept) = self.elsewhere.iter().rposition(|kept| *kept == now) {
             return kept;
         }
@@ -98,7 +99,7 @@ impl Koil {
             .with_id
             .iter()
             .filter_map(|(&index, (before, afters))| {
-                let is_dir = self.ids[index].is_dir();
+                let is_dir = disk::is_dir(&self.ids[index]);
                 let afters: Vec<PathBuf> = (afters.iter())
                     .filter(|p| !view.contains(p, is_dir))
                     .cloned()

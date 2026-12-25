@@ -726,7 +726,7 @@ impl Koil {
     /// have one, by how many entries it has, as all of them do in [`Koil::listing`]
     /// It is asked for each dir once, and only when the listing is sorted by one of those
     pub fn listing_with(&self, dir_size: impl Fn(&Path) -> Option<u64>) -> Vec<Entry> {
-        self.listing_in(&self.view(), dir_size)
+        disk::once(|| self.listing_in(&self.view(), dir_size))
     }
 
     /// [`Koil::listing_with`], where `view` is the open view, compiled already
@@ -1776,12 +1776,14 @@ impl Koil {
             }
         }
 
-        for (&index, (before, _afters)) in &self.diff.with_id {
-            if view.contains(before, disk::is_dir(&self.ids[index])) {
-                self.current_listing.insert(index);
+        disk::once(|| {
+            for (&index, (before, _afters)) in &self.diff.with_id {
+                if view.contains(before, disk::is_dir(&self.ids[index])) {
+                    self.current_listing.insert(index);
+                }
             }
-        }
-        self.drop_dirs_there();
+            self.drop_dirs_there();
+        });
     }
 
     /// Take the new dirs that are on disk already, and stay there, out of the diff: making them

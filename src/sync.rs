@@ -2,6 +2,7 @@
 
 use crate::apply::Undo;
 use crate::diff::Diff;
+use crate::disk;
 use crate::pattern::{LeftOut, Prune, View};
 use crate::{
     Entry, Id, Koil, Metadata, Settings, SortBy, Warning, on_disk, rebase, to_id, with_slashes,
@@ -291,13 +292,15 @@ impl Koil {
         }
         let view = self.view();
         let left_out = self.pattern.as_ref().map(|_| self.left_out());
-        let others: HashSet<PathBuf> = (self.diff.with_id.iter())
-            .filter(|&(&index, (before, _))| {
-                !view.contains(before, self.ids[index].is_dir())
-                    || left_out.as_ref().is_some_and(|l| l.has(before))
-            })
-            .filter_map(|(_, (before, _))| Some(before.parent()?.to_path_buf()))
-            .collect();
+        let others: HashSet<PathBuf> = disk::once(|| {
+            (self.diff.with_id.iter())
+                .filter(|&(&index, (before, _))| {
+                    !view.contains(before, disk::is_dir(&self.ids[index]))
+                        || left_out.as_ref().is_some_and(|l| l.has(before))
+                })
+                .filter_map(|(_, (before, _))| Some(before.parent()?.to_path_buf()))
+                .collect()
+        });
         let mut dirs: BTreeMap<PathBuf, bool> = others.iter().map(|d| (d.clone(), false)).collect();
         if let Some(parent) = self.current_dir.parent() {
             dirs.insert(parent.to_path_buf(), false);
