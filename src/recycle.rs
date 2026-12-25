@@ -11,14 +11,6 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use std::{cell::RefCell, fs, io, ptr};
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
-};
-use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR,
-    SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
-};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetShortPathNameW, GetVolumeNameForVolumeMountPointW,
     GetVolumePathNameW,
@@ -371,56 +363,11 @@ pub(crate) fn just_trashed(
 pub(crate) fn put_back(id: &Path, original: &Path) -> io::Result<()> {
     crate::apply::rename_to_free(id, original)?;
     // as far as it can: it is back
-    inherit(original);
+    crate::permissions::inherit(original);
     if let Some(record) = record_path(id) {
         let _ = fs::remove_file(record);
     }
     Ok(())
-}
-
-/// Give what is at `path`, and in it, the permissions its dir gives it now, but for those of its
-/// own: a move within a drive keeps those of the dir it was in, and the shell gave what it
-/// trashed the bin's, which are for its user alone
-fn inherit(path: &Path) {
-    let name = wide(as_written(path).as_os_str());
-    let mut own: *mut ACL = ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    let none = ptr::null_mut;
-    // SAFETY: `name` ends with a 0, and only the permissions are asked for, which `own` points to
-    // in `descriptor`, freed below
-    let failed = unsafe {
-        GetNamedSecurityInfoW(
-            name.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            none(),
-            none(),
-            &mut own,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if failed != 0 {
-        return;
-    }
-    let (mut control, mut revision) = (0, 0);
-    // SAFETY: `descriptor` is valid, and `own` with it; those of the dir it was in, which are
-    // marked so, are left out and made anew
-    unsafe {
-        let told = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0;
-        if told && control & SE_DACL_PROTECTED == 0 && !own.is_null() {
-            SetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                own,
-                ptr::null(),
-            );
-        }
-        LocalFree(descriptor);
-    }
 }
 
 /// `text` as Windows' functions take it, with a 0 at its end

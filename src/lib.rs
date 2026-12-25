@@ -30,6 +30,8 @@ mod junction;
 mod location;
 mod names;
 mod pattern;
+#[cfg(windows)]
+mod permissions;
 mod planner;
 mod preview;
 #[cfg(windows)]

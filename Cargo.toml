@@ -25,8 +25,6 @@ dunce = "1.0"
 # regexes that look around and back (`(?<!a)`, `\1`), the rest is matched as `regex` does
 # its `Expr` (see `loosen`) may change in a new version
 fancy-regex = "~0.20"
-# sets the times of what is moved to another drive, also of a dir or a link
-filetime = "0.2"
 # from 0.4.22, a `[!a]` does not match a `/`
 globset = "0.4.22"
 ignore = "0.4.33"
@@ -83,5 +81,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemServices",
 ] }
 
+# sets the times of what is moved to another drive, also of a dir or a link; on Windows `std`
+# does, with when it was made
+[target.'cfg(not(windows))'.dependencies]
+filetime = "0.2"
+
 [dev-dependencies]
+filetime = "0.2"
 tempfile = "3.27.0"

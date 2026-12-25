@@ -932,10 +932,10 @@ fn apple_double(path: &Path) -> bool {
 /// A dir always gets its permissions, or everyone could read a copy of one that only its owner
 /// could, and on macOS its extended attributes (tags, a comment, an icon), its ACL, and whether
 /// it is hidden, as a file's copy has them
-/// With `moved`, all of it, also its times, and on macOS all its flags (locked)
+/// With `moved`, all of it, also its times, on macOS all its flags (locked), and on Windows a
+/// file's own permissions too, which its copy does not have
 /// A filesystem that can not keep one of them (a link's times, on some) keeps the rest
 fn keep_metadata(src: &Path, meta: &fs::Metadata, dst: &Path, moved: bool) {
-    use filetime::FileTime;
     let _ = src;
     if meta.is_dir() {
         #[cfg(target_os = "macos")]
@@ -949,9 +949,41 @@ fn keep_metadata(src: &Path, meta: &fs::Metadata, dst: &Path, moved: bool) {
         }
         let _ = fs::set_permissions(dst, meta.permissions());
     }
+    #[cfg(windows)]
+    if !meta.is_symlink() && (moved || meta.is_dir()) {
+        crate::permissions::copy_own(src, dst);
+    }
     if !moved {
         return;
     }
+    #[cfg(windows)]
+    let _ = keep_times(meta, dst);
+    #[cfg(not(windows))]
+    keep_times_and_flags(meta, dst);
+}
+
+/// Give `dst` (a link itself) the times in `meta`, also when it was made, as Explorer does
+#[cfg(windows)]
+fn keep_times(meta: &fs::Metadata, dst: &Path) -> io::Result<()> {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+    };
+    let times = fs::FileTimes::new()
+        .set_accessed(meta.accessed()?)
+        .set_modified(meta.modified()?)
+        .set_created(meta.created()?);
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dst)?
+        .set_times(times)
+}
+
+/// Give `dst` (a link itself) the times in `meta`, and on macOS a dir its flags
+#[cfg(not(windows))]
+fn keep_times_and_flags(meta: &fs::Metadata, dst: &Path) {
+    use filetime::FileTime;
     let accessed = FileTime::from_last_access_time(meta);
     let modified = FileTime::from_last_modification_time(meta);
     if meta.is_symlink() {

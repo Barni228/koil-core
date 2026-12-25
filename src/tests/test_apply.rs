@@ -2084,6 +2084,72 @@ fn test_copy_a_link_without_the_right_to() {
     }
 }
 
+/// What is moved to another drive on Windows keeps when it was made, and the permissions it was
+/// given itself, and a copy of a dir those, or anyone could read what is in a private one
+#[cfg(windows)]
+#[test]
+fn test_move_across_keeps_what_windows_does() {
+    let temp = test_temp_dir();
+    let root = temp.path();
+    let icacls = |path: &str, args: &[&str]| {
+        let done = std::process::Command::new("icacls")
+            .arg(root.join(path))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        // the path is before the first of them
+        said.split_once(path.rsplit('/').next().unwrap())
+            .unwrap()
+            .1
+            .trim_start()
+            .to_string()
+    };
+    // `dir` is private, and everyone may read `dir/x`, by its number, as its name is in the
+    // system's language
+    let user = format!("{}:(OI)(CI)F", std::env::var("USERNAME").unwrap());
+    icacls("dir", &["/inheritance:r", "/grant", &user]);
+    icacls("dir/x", &["/grant", "*S-1-1-0:R"]);
+    let lines = |path: &str| {
+        let said = icacls(path, &[]);
+        let lines = said.lines().map(|line| line.trim().to_string());
+        lines.filter(|line| line.contains(":(")).collect::<Vec<_>>()
+    };
+    let parts = ["", "/x", "/sub", "/sub/y"];
+    let permissions = |dir: &str| parts.map(|part| lines(&format!("{dir}{part}")));
+    let made = |dir: &str| {
+        parts.map(|part| {
+            root.join(format!("{dir}{part}"))
+                .metadata()
+                .unwrap()
+                .created()
+                .unwrap()
+        })
+    };
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    for part in parts {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(root.join(format!("dir{part}")))
+            .unwrap();
+        file.set_times(fs::FileTimes::new().set_created(old))
+            .unwrap();
+    }
+    let was = permissions("dir");
+
+    Action::Copy(root.join("dir"), root.join("copy"))
+        .run()
+        .unwrap();
+    assert_eq!(was[0], lines("copy"));
+    assert_ne!([old; 4], made("copy"));
+    crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap();
+    assert_eq!(was, permissions("moved"));
+    assert_eq!([old; 4], made("moved"));
+}
+
 /// What Windows refuses as it is open elsewhere is said so, with its path, for a dir too, of
 /// which it only says that access is denied
 #[cfg(windows)]
