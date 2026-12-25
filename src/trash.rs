@@ -306,7 +306,7 @@ mod platform {
         retry(|| trash::delete(path), |err| refused(err) && on_disk(path)).map_err(|err| {
             match not_taken(&err) {
                 true => no_trash(path),
-                false => io::Error::other(err),
+                false => said(path, err),
             }
         })?;
         // the item that came from `path` and is the file that was there, as the trash gives
@@ -419,6 +419,25 @@ mod platform {
             0x8007_007B, // ERROR_INVALID_NAME: `trash` does not give the shell such a path
         ];
         matches!(err, trash::Error::Os { code, .. } if NOT_TAKEN.contains(&(*code as u32)))
+    }
+
+    /// Why the shell did not trash what is at `path`, without its codes
+    #[cfg(windows)]
+    fn said(path: &Path, err: trash::Error) -> io::Error {
+        if refused(&err) {
+            return crate::apply::is_in_use(path);
+        }
+        match err {
+            trash::Error::Os { description, .. } | trash::Error::Unknown { description } => {
+                io::Error::other(description.replace("windows error: ", ""))
+            }
+            err => io::Error::other(err),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn said(_: &Path, err: trash::Error) -> io::Error {
+        io::Error::other(err)
     }
 
     /// The freedesktop trash takes anything (see [`has_trash`])

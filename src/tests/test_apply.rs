@@ -2084,6 +2084,39 @@ fn test_copy_a_link_without_the_right_to() {
     }
 }
 
+/// What Windows refuses as it is open elsewhere is said so, with its path, for a dir too, of
+/// which it only says that access is denied
+#[cfg(windows)]
+#[test]
+fn test_says_what_is_open() {
+    let temp = test_temp_dir();
+    let dir = temp.path().join("dir");
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut open = fs::OpenOptions::new();
+        open.read(true).share_mode(1).open(dir.join("x")).unwrap()
+    };
+    let actions = [
+        Action::Rename(dir.clone(), temp.path().join("moved")),
+        Action::DeleteDir(dir.clone()),
+        Action::DeleteFile(dir.join("x")),
+    ];
+    // at once, as each waits for a while first
+    std::thread::scope(|scope| {
+        for action in &actions {
+            scope.spawn(|| {
+                let error = action.run().unwrap_err();
+                assert_eq!(io::ErrorKind::ResourceBusy, error.kind(), "{error}");
+                let path = shown(action.removes().unwrap());
+                let said = error.to_string();
+                assert!(said.starts_with(&format!("`{path}`")), "{said}");
+                assert!(said.contains("open in another program"), "{said}");
+            });
+        }
+    });
+    drop(held);
+}
+
 /// A move across of a dir with something open in it changes nothing on Windows: what was not open
 /// was removed from it, and the copy stayed
 #[cfg(windows)]

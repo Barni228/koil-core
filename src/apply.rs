@@ -547,6 +547,22 @@ pub(crate) fn in_use(err: &io::Error) -> bool {
     cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// What a step fails with once Windows refused it for too long (see [`in_use`]): it does not say
+/// which program has what open, nor of a dir that it is that at all, but `Access is denied`
+pub(crate) fn is_in_use(path: &Path) -> io::Error {
+    let what = match path.is_dir() {
+        true => ", or something in it,",
+        false => "",
+    };
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!(
+            "`{}`{what} is open in another program, or can't be changed",
+            shown(path)
+        ),
+    )
+}
+
 /// Move `src` to `dst`, which must be free: a rename, but to another filesystem (another
 /// drive), where nothing can be renamed to, it is copied and then removed ([`move_across`])
 /// Retried while Windows refuses it (see [`retry`]), and `dst` is checked before each try, as it
@@ -569,6 +585,7 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
     );
     match renamed {
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => move_across(src, dst),
+        Err(err) if in_use(&err) => Err(is_in_use(src)),
         result => result,
     }
 }
@@ -689,7 +706,10 @@ fn remove_source(src: &Path, removed: &mut bool) -> io::Result<()> {
         }
         hidden.push("koil-moved");
         let away = src.with_file_name(hidden);
-        retry(|| rename_to_free(src, &away), in_use)?;
+        retry(|| rename_to_free(src, &away), in_use).map_err(|err| match in_use(&err) {
+            true => is_in_use(src),
+            false => err,
+        })?;
         // something in it that can not be removed, or was opened since
         return remove(&away, removed).inspect_err(|_| {
             let _ = rename_to_free(&away, src);
