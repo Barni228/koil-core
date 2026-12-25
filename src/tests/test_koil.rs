@@ -931,6 +931,37 @@ fn test_new_dir_made_by_others() {
     assert_eq!(listing, koil.listing());
 }
 
+/// Names are one on Windows where the disk says so, by its own table: what Unicode takes for two
+/// cases of a letter can be two names there, which were refused as one
+#[cfg(windows)]
+#[test]
+fn test_names_that_only_unicode_takes_for_one() {
+    for (a, b) in [
+        ("ß", "ẞ"),
+        ("Σ", "ς"),
+        ("ǆ", "ǅ"),
+        ("𐐀", "𐐨"),
+        ("É", "é"),
+        ("σ", "Σ"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let names = [a, b].map(|letter| format!("t{letter}.txt"));
+        fs::write(temp.path().join(&names[0]), "").unwrap();
+        let one = temp.path().join(&names[1]).exists();
+        assert_eq!(["É", "σ"].contains(&a), one, "{a} {b}");
+        fs::remove_file(temp.path().join(&names[0])).unwrap();
+
+        let mut koil = Koil::default();
+        koil.open(temp.path()).unwrap();
+        let entries = names.each_ref().map(|name| without_id(name));
+        assert_eq!(one, koil.update(&entries).is_err(), "{a} {b}");
+        if !one {
+            koil.apply().unwrap();
+            assert!(names.iter().all(|name| temp.path().join(name).exists()));
+        }
+    }
+}
+
 #[test]
 fn test_already_exists_ignoring_case() {
     // only on filesystems that ignore case, like the default one on macOS

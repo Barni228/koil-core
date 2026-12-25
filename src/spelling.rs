@@ -46,13 +46,7 @@ impl Spelling {
                 true => Cow::Owned(text.to_ascii_lowercase().into()),
                 false => Cow::Borrowed(path),
             },
-            // each character by itself: `str::to_lowercase` writes a `Σ` at a word's end as `ς`
-            Rule::Case => {
-                let text = decomposed(text);
-                let lowercase = (text.chars().flat_map(char::to_lowercase))
-                    .map(|c| if c == 'ς' { 'σ' } else { c });
-                Cow::Owned(lowercase.collect::<String>().into())
-            }
+            Rule::Case => Cow::Owned(without_case(&decomposed(text)).into()),
         }
     }
 
@@ -172,6 +166,52 @@ pub fn composed(text: &str) -> Cow<'_, str> {
         true => Cow::Borrowed(text),
         false => Cow::Owned(text.nfc().collect()),
     }
+}
+
+/// `text` as all that differ from it only in case have it
+#[cfg(not(windows))]
+fn without_case(text: &str) -> String {
+    // each character by itself: `str::to_lowercase` writes a `Σ` at a word's end as `ς`
+    (text.chars().flat_map(char::to_lowercase))
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
+/// `text` as all that differ from it only in case have it, as NTFS tells: by Windows' own table,
+/// not Unicode's, by which `ß` and `ẞ`, or `Σ` and `ς`, would be one name, and where nothing
+/// beyond UTF-16's first 65,536 characters has a case
+/// The table is as the disk is for every character that has a case, on Windows 11
+#[cfg(windows)]
+fn without_case(text: &str) -> String {
+    use windows_sys::Win32::Globalization::{LCMAP_UPPERCASE, LCMapStringEx};
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut upper = vec![0u16; units.len()];
+    // the locale that is no language's
+    let locale = [0u16];
+    // SAFETY: `locale` ends with a 0, and both texts are as long as said: a character has as many
+    // units in each case
+    let done = unsafe {
+        LCMapStringEx(
+            locale.as_ptr(),
+            LCMAP_UPPERCASE,
+            units.as_ptr(),
+            units.len() as i32,
+            upper.as_mut_ptr(),
+            upper.len() as i32,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if done as usize != units.len() {
+        return text.to_ascii_lowercase();
+    }
+    let is_half = |unit: u16| (0xD800..0xE000).contains(&unit);
+    let folded: Vec<u16> = (units.into_iter().zip(upper))
+        .map(|(unit, upper)| if is_half(unit) { unit } else { upper })
+        .collect();
+    // an ASCII one has its key in lowercase
+    String::from_utf16_lossy(&folded).to_ascii_lowercase()
 }
 
 /// `text` with each accent apart from its letter, where that is the same name
