@@ -24,7 +24,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dunce = "1.0"
 # regexes that look around and back (`(?<!a)`, `\1`), the rest is matched as `regex` does
 # its `Expr` (see `loosen`) may change in a new version
-fancy-regex = "~0.20"
+fancy-regex = "~0.22"
 # from 0.4.22, a `[!a]` does not match a `/`
 globset = "0.4.22"
 ignore = "0.4.33"
@@ -69,7 +69,7 @@ same-file = "1.0"
 # the space a file takes on disk (`disk_size`), what the recycle bin takes, and the permissions of
 # what comes back from it (`recycle.rs`), to make a junction (`junction.rs`), and which names are
 # one but for their case (`spelling.rs`)
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
@@ -81,11 +81,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemServices",
 ] }
 
-# sets the times of what is moved to another drive, also of a dir or a link; on Windows `std`
-# does, with when it was made
+# sets the times of what is moved to another drive, also of a dir or a link, as `std` does only from
+# Rust 1.99; on Windows it can, with when it was made
 [target.'cfg(not(windows))'.dependencies]
 filetime = "0.2"
 
 [dev-dependencies]
-filetime = "0.2"
 tempfile = "3.27.0"

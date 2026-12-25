@@ -982,6 +982,7 @@ fn keep_times(meta: &fs::Metadata, dst: &Path) -> io::Result<()> {
 
 /// Give `dst` (a link itself) the times in `meta`, and on macOS a dir its flags
 #[cfg(not(windows))]
+#[allow(deprecated)] // `filetime` is, for what `std` has only from Rust 1.99
 fn keep_times_and_flags(meta: &fs::Metadata, dst: &Path) {
     use filetime::FileTime;
     let accessed = FileTime::from_last_access_time(meta);

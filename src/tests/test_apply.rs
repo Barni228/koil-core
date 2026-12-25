@@ -1847,10 +1847,28 @@ fn test_undo_in_renamed_dir() {
     assert_eq!(before, snapshot(temp.path()));
 }
 
-/// When what is at `path` (the link itself, for a link) was modified, in seconds
+/// When what is at `path` (a link itself) was modified, in seconds
 fn modified(path: &Path) -> i64 {
-    filetime::FileTime::from_last_modification_time(&path.symlink_metadata().unwrap())
-        .unix_seconds()
+    let time = path.symlink_metadata().unwrap().modified().unwrap();
+    time.duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// Have what is at `path` accessed and modified `time` seconds after 1970
+fn set_time(path: &Path, time: i64) {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(time as u64);
+    let mut open = fs::OpenOptions::new();
+    // a dir can only be opened to be read, and on Windows only so, which sets the times of both
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    open.read(true);
+    let times = fs::FileTimes::new().set_accessed(time).set_modified(time);
+    open.open(path).unwrap().set_times(times).unwrap();
 }
 
 /// Make everything in a [`test_temp_dir`] at `root` modified at times of its own, long ago,
@@ -1864,8 +1882,7 @@ fn set_old_times(root: &Path) -> Vec<(&'static str, i64)> {
         ("dir", 1_400_000_000),
     ];
     for (path, time) in times {
-        let time = filetime::FileTime::from_unix_time(time, 0);
-        filetime::set_file_times(root.join(path), time, time).unwrap();
+        set_time(&root.join(path), time);
     }
     times.to_vec()
 }
