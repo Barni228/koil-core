@@ -549,8 +549,8 @@ pub(crate) fn in_use(err: &io::Error) -> bool {
 
 /// Move `src` to `dst`, which must be free: a rename, but to another filesystem (another
 /// drive), where nothing can be renamed to, it is copied and then removed ([`move_across`])
-/// Retried while Windows refuses it (see [`retry`]), and `dst` is checked before each try, as
-/// `fs::rename` replaces a file there, which may have come while it waited
+/// Retried while Windows refuses it (see [`retry`]), and `dst` is checked before each try, as it
+/// may have come while it waited
 pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(target_os = "emscripten")]
     if let Some(home) = std::env::home_dir() {
@@ -591,8 +591,24 @@ pub(crate) fn leave_home(src: &Path, home: &Path) -> io::Result<()> {
 /// Rename `src` to `dst`, where nothing is: if something came there since that was checked (it
 /// takes a moment, in which another program can make a file), it fails, and what came stays,
 /// where `fs::rename` replaces it for good
-/// Windows, and a filesystem that can not do that (some network ones), have only the check
+/// A filesystem that can not do that (some network ones) has only the check
 pub(crate) fn rename_to_free(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use crate::recycle::{as_written, wide};
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let path = |path: &Path| wide(as_written(path).as_os_str());
+        // SAFETY: both paths end with a 0; without a flag it replaces nothing, nor copies to
+        // another drive
+        if unsafe { MoveFileExW(path(src).as_ptr(), path(dst).as_ptr(), 0) } != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        Err(match err.kind() {
+            io::ErrorKind::AlreadyExists => already_exists(dst),
+            _ => err,
+        })
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let (from, to) = (c_path(src)?, c_path(dst)?);
@@ -621,6 +637,7 @@ pub(crate) fn rename_to_free(src: &Path, dst: &Path) -> io::Result<()> {
             return Err(already_exists(dst));
         }
     }
+    #[cfg(not(windows))]
     fs::rename(src, dst)
 }
 

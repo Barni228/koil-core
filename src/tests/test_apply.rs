@@ -2009,15 +2009,9 @@ fn test_move_across_of_a_locked_file() {
 /// tries to make the path at the same moment, and only one of them can
 #[test]
 fn test_never_overwrites_what_just_came() {
-    // Windows' rename has only the check
-    let kinds: &[bool] = if cfg!(windows) {
-        &[true]
-    } else {
-        &[true, false]
-    };
     let temp = tempfile::tempdir().unwrap();
     let (from, to) = (temp.path().join("from"), temp.path().join("to"));
-    for &copy in kinds {
+    for copy in [true, false] {
         for _ in 0..200 {
             fs::write(&from, "ours").unwrap();
             let start = std::sync::Barrier::new(2);
