@@ -2,6 +2,7 @@
 
 use crate::apply::{Blocked, ForGood, Undo, inside, same_entry};
 use crate::diff::{Diff, Outcome};
+use crate::disk::on_disk;
 use crate::drives::{drive_name, is_drive_root, is_drives};
 use crate::error::io_error;
 use crate::pattern::{View, Walked};
@@ -19,6 +20,7 @@ use typed_builder::TypedBuilder;
 
 pub mod apply;
 mod diff;
+mod disk;
 mod drives;
 mod elsewhere;
 mod error;
@@ -863,7 +865,7 @@ impl Koil {
 
     /// The actions that [`Koil::apply`] would run to do what user did, in order
     pub fn compute_actions(&self) -> Vec<Action> {
-        self.diff.clone().compute_actions()
+        disk::once(|| self.diff.clone().compute_actions())
     }
 
     /// Whether there are changes to apply (see [`Koil::compute_actions`]), from the changes
@@ -878,11 +880,16 @@ impl Koil {
     /// A frontend can show them to confirm, and apply only the ones user picks with
     /// [`Koil::apply_only`], picking what each needs along with it
     pub fn changes(&self) -> Vec<Change> {
-        let actions: Vec<Action> = planner::order(&self.diff.clone().actions(), Path::is_dir)
+        disk::once(|| self.changes_there())
+    }
+
+    /// See [`Koil::changes`]
+    fn changes_there(&self) -> Vec<Change> {
+        let actions: Vec<Action> = planner::order(&self.diff.clone().actions(), disk::is_dir)
             .into_iter()
             .flatten()
             .collect();
-        let needs = planner::needs(&actions, Path::is_dir);
+        let needs = planner::needs(&actions, disk::is_dir);
         (actions.into_iter().zip(needs))
             .map(|(action, needs)| Change { action, needs })
             .collect()
@@ -921,7 +928,7 @@ impl Koil {
             .filter_map(|(action, applied)| applied.then_some(action))
             .collect();
         can_move(&actions)?;
-        let steps = planner::plan_actions(&actions, on_disk, Path::is_dir);
+        let steps = disk::once(|| planner::plan_actions(&actions, on_disk, disk::is_dir));
         self.run_keeping(&steps, &ForGood::only(for_good))
     }
 
@@ -1012,7 +1019,7 @@ impl Koil {
     pub fn create_now(&mut self, paths: &[impl AsRef<Path>]) -> Result<Report, KoilError> {
         let actions = self.create_steps(paths)?;
         // two dirs copied into each other are a cycle
-        let steps = planner::plan_actions(&actions, on_disk, Path::is_dir);
+        let steps = disk::once(|| planner::plan_actions(&actions, on_disk, disk::is_dir));
         self.run_keeping(&steps, &ForGood::only(&[]))
     }
 
@@ -1108,7 +1115,8 @@ impl Koil {
             }
         }
         let steps = order.iter().map(|&(i, k)| &self.undo[i].steps[k]);
-        let blocked = apply::check_each(steps, &trash::Contents::default(), &ForGood::Any);
+        let blocked =
+            disk::once(|| apply::check_each(steps, &trash::Contents::default(), &ForGood::Any));
         let why = |at: usize| {
             let (i, k) = order[at];
             Some((self.undo[i].steps[k].clone(), blocked[at].clone()?))
@@ -1562,7 +1570,7 @@ impl Koil {
         if total == 0 {
             return Err(KoilError::NothingToUndo);
         }
-        apply::check(steps(), &trash::Contents::default(), for_good)
+        disk::once(|| apply::check(steps(), &trash::Contents::default(), for_good))
             .map_err(|(step, blocked)| KoilError::UndoBlocked { step, blocked })?;
 
         let mut ran = Vec::new();
@@ -1769,7 +1777,7 @@ impl Koil {
         }
 
         for (&index, (before, _afters)) in &self.diff.with_id {
-            if view.contains(before, self.ids[index].is_dir()) {
+            if view.contains(before, disk::is_dir(&self.ids[index])) {
                 self.current_listing.insert(index);
             }
         }
@@ -1781,7 +1789,7 @@ impl Koil {
     /// (one written where a hidden one is, which user may write to go into it)
     fn drop_dirs_there(&mut self) {
         let there: Vec<PathBuf> = (self.diff.without_id.iter())
-            .filter(|(path, is_dir)| **is_dir && path.is_dir())
+            .filter(|(path, is_dir)| **is_dir && disk::is_dir(path))
             .map(|(path, _)| path.clone())
             .collect();
         if there.is_empty() {
@@ -1851,7 +1859,7 @@ impl Koil {
     fn is_dir_at(&self, index: usize) -> bool {
         match self.seen.get(&index) {
             Some(seen) if self.current_listing.contains(&index) => seen.meta.is_dir,
-            _ => self.ids[index].is_dir(),
+            _ => disk::is_dir(&self.ids[index]),
         }
     }
 
@@ -1971,6 +1979,11 @@ impl Koil {
 
     /// See [`Koil::update`], which runs it on a copy, as it is left half updated if it fails
     fn update_entries(&mut self, entries: &[Entry]) -> Result<Vec<EntryWarning>, UpdateError> {
+        disk::once(|| self.read_entries(entries))
+    }
+
+    /// See [`Koil::update_entries`]
+    fn read_entries(&mut self, entries: &[Entry]) -> Result<Vec<EntryWarning>, UpdateError> {
         if self.shows_drives() {
             return self.update_drives(entries);
         }
@@ -2205,7 +2218,7 @@ impl Koil {
             // a file that is not on disk yet, which something written elsewhere is inside (if it
             // is on disk, that is inside what is there now)
             let is_dir = match index {
-                Some(index) => self.ids[index].is_dir(),
+                Some(index) => disk::is_dir(&self.ids[index]),
                 None => self.diff.without_id.get(&path) == Some(&true),
             };
             if !is_dir && around_elsewhere.contains(key.as_ref()) && !on_disk(&path) {
@@ -2309,12 +2322,16 @@ impl Koil {
                         inside.map(|(i, ..)| *i)
                     })
             };
-            let is_file = |dir: &&Path| outcome.brought(dir).is_some_and(|there| !there.is_dir());
+            let is_file = |dir: &&Path| {
+                outcome
+                    .brought(dir)
+                    .is_some_and(|there| !disk::is_dir(&there))
+            };
             let kind = if let Some(file) = path.ancestors().skip(1).find(is_file) {
                 Some((None, EntryErrorKind::NotADirectory(shown(file))))
             } else if let Some(there) = outcome.brought(path) {
                 // a file where a dir is missing is said of what goes in it
-                (!(new_dir(path) && there.is_dir() || missing.contains(path)))
+                (!(new_dir(path) && disk::is_dir(&there) || missing.contains(path)))
                     .then(|| (None, EntryErrorKind::AlreadyExists(shown(path))))
             } else {
                 let way = outcome.way(path);
@@ -2354,7 +2371,7 @@ impl Koil {
             let stays = || (self.diff.with_id.get(&index)).is_some_and(|c| c.1.contains(before));
             before == path || !stays() && same_entry(before, path).unwrap_or(false)
         });
-        !(renamed || outcome.frees(path) || new_dir && path.is_dir())
+        !(renamed || outcome.frees(path) || new_dir && disk::is_dir(path))
     }
 
     /// Every part of `path` (inside [`Koil::current_dir`]) that is not on disk yet, so it is a
@@ -2379,7 +2396,7 @@ impl Koil {
 
         for parent in parents {
             if on_disk(parent) && !outcome.takes_file(parent) {
-                if parent.is_dir() {
+                if disk::is_dir(parent) {
                     break;
                 }
                 return Err(self.name(parent));
@@ -2507,12 +2524,6 @@ pub(crate) fn shown(path: &Path) -> String {
 /// Whether `name` is hidden, as it starts with a `.`
 fn is_hidden(name: impl AsRef<OsStr>) -> bool {
     name.as_ref().as_encoded_bytes().starts_with(b".")
-}
-
-/// Whether something is at `path`, even a broken link, as a link is not followed
-/// Nothing is in the drives, which Windows would read on its current drive (see [`in_drives`])
-pub(crate) fn on_disk(path: &Path) -> bool {
-    !in_drives(path) && path.symlink_metadata().is_ok()
 }
 
 /// `path` with its start `from` replaced by `to`, `None` if it is neither `from` nor inside it

@@ -1,7 +1,7 @@
 use crate::apply::{FileId, Undo, file_id, same_entry};
 use crate::serde_path::Repr;
 use crate::spelling::Spelling;
-use crate::{Action, on_disk, planner, rebase};
+use crate::{Action, disk, on_disk, planner, rebase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -366,14 +366,14 @@ impl Diff {
     /// inside one goes in a new dir made there (see [`planner::order`]), by their keys
     fn gone_files(&self, spelling: &Spelling) -> HashSet<PathBuf> {
         (self.with_id.values())
-            .filter(|(before, afters)| !afters.contains(before) && !before.is_dir())
+            .filter(|(before, afters)| !afters.contains(before) && !disk::is_dir(before))
             .map(|(before, _)| spelling.key(before).into_owned())
             .collect()
     }
 
     /// Compute actions required to resolve this diff, in the order they can run
     pub fn compute_actions(self) -> Vec<Action> {
-        planner::plan_actions(&self.actions(), on_disk, Path::is_dir)
+        planner::plan_actions(&self.actions(), on_disk, disk::is_dir)
     }
 
     /// The actions required to resolve this diff, in no particular order, and with rename
@@ -398,7 +398,7 @@ impl Diff {
             // Deletes
             // if this id no longer has a path, then it was removed
             if after.is_empty() {
-                if before.is_dir() {
+                if disk::is_dir(&before) {
                     actions.push(Action::DeleteDir(before.clone()));
                 } else {
                     actions.push(Action::DeleteFile(before.clone()));
@@ -539,7 +539,7 @@ impl Diff {
         let mut renamed = HashMap::new();
         let mut brings = HashMap::new();
         for (before, afters) in self.with_id.values() {
-            if !before.is_dir() {
+            if !disk::is_dir(before) {
                 files.extend(afters.iter().map(|path| spelling.key(path).into_owned()));
                 continue;
             }
@@ -657,7 +657,7 @@ impl Outcome<'_> {
         let around = || path.ancestors().skip(1);
         let dir = around().find(|dir| self.brings.contains_key(dir))?;
         // what is written in a dir that is there now goes in that one
-        let there = around().find(|p| p.is_dir());
+        let there = around().find(|p| disk::is_dir(p));
         match there.is_some_and(|there| there.starts_with(dir)) {
             true => None,
             false => self.brings.get_key_value(dir).map(|(dir, _)| *dir),
@@ -699,7 +699,7 @@ pub fn moved_into_itself(actions: &[Action]) -> Option<&Action> {
     // a file takes nothing along: what goes in it goes in the new dir made at its path
     let renamed: HashMap<&Path, &Path> = (actions.iter())
         .filter_map(|action| match action {
-            Action::Rename(from, to) if from.is_dir() => Some((from.as_path(), to.as_path())),
+            Action::Rename(from, to) if disk::is_dir(from) => Some((from.as_path(), to.as_path())),
             _ => None,
         })
         .collect();

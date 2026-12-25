@@ -1123,7 +1123,7 @@ pub(crate) fn open_itself(path: &Path) -> io::Result<fs::File> {
 /// The parents of `dst` that exist are also compared as files, which catches a path that only
 /// differs in case on a filesystem that ignores case
 pub(crate) fn inside(src: &Path, dst: &Path) -> bool {
-    src.symlink_metadata().is_ok_and(|m| m.is_dir())
+    crate::disk::is_dir_itself(src)
         && (dst.ancestors().skip(1))
             .any(|parent| parent == src || same_file(parent, src).unwrap_or(false))
 }

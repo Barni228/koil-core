@@ -8,8 +8,9 @@ use crate::trash::closest_there;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::time::{Duration, SystemTime};
-use std::{fs, io, ptr};
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime};
+use std::{cell::RefCell, fs, io, ptr};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
@@ -36,18 +37,51 @@ const LONGEST: usize = 259;
 /// The drive is the volume `path` is on (a volume mounted in a dir of another counts); a share
 /// is told by its path alone, so one that does not answer is not waited on
 pub(crate) fn has_bin(path: &Path) -> bool {
-    Volume::of(path).is_some_and(|volume| volume.has_bin())
+    Place::of(path).bin.is_some()
 }
 
 /// Whether what is at `path` can go to the bin: its drive has one (see [`has_bin`]), which it is
 /// not too large for, and the shell can be given its path. Each file in a dir is asked its size
 pub(crate) fn takes(path: &Path) -> bool {
-    Volume::of(path).is_some_and(|volume| {
-        volume.has_bin()
-            && shell_reads(path)
-            && length(path) <= LONGEST
-            && at_most(path, volume.capacity())
+    let place = Place::of(path);
+    place.bin.is_some_and(|most| {
+        shell_reads(path) && length(path, &place.dir) <= LONGEST && at_most(path, most)
     })
+}
+
+/// What the paths in one dir have in common, which is asked again only after a moment, as
+/// thousands of them are asked about in a row, and it takes 0.4 ms
+struct Place {
+    /// The dir as it was given, and when that was
+    given: (PathBuf, Instant),
+    /// The dir as Windows has it in full, with each link read
+    dir: PathBuf,
+    /// The most the bin of its drive takes, in bytes, `None` if there is none, or it is off
+    bin: Option<u64>,
+}
+
+impl Place {
+    fn of(path: &Path) -> Rc<Place> {
+        const KEPT: Duration = Duration::from_secs(1);
+        thread_local! {
+            static LAST: RefCell<Option<Rc<Place>>> = const { RefCell::new(None) };
+        }
+        let dir = path.parent().unwrap_or(path);
+        let last = LAST.with_borrow(|last| last.clone());
+        let last = last.filter(|last| last.given.0 == dir && last.given.1.elapsed() < KEPT);
+        last.unwrap_or_else(|| {
+            let bin = Volume::of(dir)
+                .filter(Volume::has_bin)
+                .map(|volume| volume.capacity());
+            let place = Rc::new(Place {
+                given: (dir.to_path_buf(), Instant::now()),
+                dir: fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+                bin,
+            });
+            LAST.set(Some(place.clone()));
+            place
+        })
+    }
 }
 
 /// A fixed drive, or a volume mounted in a dir
@@ -170,14 +204,10 @@ fn shell_reads(path: &Path) -> bool {
     })
 }
 
-/// How long `path` is as the shell gets it: in full, with each link its dir is reached by read,
-/// or by its short names if that is shorter
-fn length(path: &Path) -> usize {
-    let full = match (path.parent(), path.file_name()) {
-        (Some(dir), Some(name)) => fs::canonicalize(dir).map(|dir| dir.join(name)),
-        _ => fs::canonicalize(path),
-    };
-    let full = as_written(&full.unwrap_or_else(|_| path.to_path_buf()));
+/// How long `path` is as the shell gets it: in full, in `dir`, or by its short names if that is
+/// shorter
+fn length(path: &Path, dir: &Path) -> usize {
+    let full = as_written(&dir.join(path.file_name().unwrap_or_default()));
     let start = match full.as_os_str().as_encoded_bytes().starts_with(br"\\?\") {
         true => r"\\?\".len(),
         false => 0,
