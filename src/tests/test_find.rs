@@ -282,8 +282,9 @@ fn test_find_accents() {
         };
         for pattern in [pattern.to_string(), apart(pattern)] {
             let mut koil = Koil::default();
-            koil.open_with(root.join(&pattern), settings.clone())
-                .unwrap();
+            // only a `/` ends a part of a pattern, also on Windows
+            let location = format!("{}/{pattern}", with_slashes(&root).display());
+            koil.open_with(location, settings.clone()).unwrap();
             assert_eq!(names_of(koil.listing()), [files[1]], "{pattern}");
         }
     }

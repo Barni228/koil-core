@@ -62,7 +62,8 @@ fn test_read_shown_edited() {
     let mut read = |real: &str, written: &str| {
         koil.ids.push(koil.current_dir().join(real));
         let entry = with_id(to_id(koil.ids.len() - 1), written);
-        let name = koil.read_shown(entry).name;
+        // with `/`, also on Windows
+        let name = with_slashes(&koil.read_shown(entry).name);
         name.to_str().unwrap().to_string()
     };
     // as it was, alone or in another dir
