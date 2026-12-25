@@ -5,9 +5,10 @@
 //! used before, deletes it for good)
 
 use crate::trash::closest_there;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::{Duration, SystemTime};
 use std::{fs, io, ptr};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
@@ -227,7 +228,7 @@ pub(crate) fn as_written(path: &Path) -> PathBuf {
         (Some(Component::Prefix(prefix)), Some(Component::RootDir)) => match prefix.kind() {
             Prefix::Disk(letter) => format!(r"\\?\{}:\", letter as char).into(),
             Prefix::UNC(server, share) => {
-                let mut start = std::ffi::OsString::from(r"\\?\UNC\");
+                let mut start = OsString::from(r"\\?\UNC\");
                 start.push(server);
                 start.push(r"\");
                 start.push(share);
@@ -248,6 +249,92 @@ pub(crate) fn as_written(path: &Path) -> PathBuf {
     written
 }
 
+/// What the bin keeps with an item, in a file next to it (`$I…` for `$R…`), as the shell's list
+/// of all the bins has it, which takes half a second with 800 items in them
+pub(crate) struct Record {
+    /// Where the item is, as the shell's list names it
+    pub id: PathBuf,
+    /// Where it was
+    pub original: PathBuf,
+    /// When it was trashed, in seconds since 1970
+    pub time: i64,
+}
+
+impl Record {
+    /// That of the item at `id`, `None` if it is not there, or its record can not be read
+    pub(crate) fn of(id: &Path) -> Option<Record> {
+        // Windows 10's: its version, 2, the item's size and when it was trashed, 8 bytes each,
+        // then its path's length in 4, and the path, with a 0 at its end; before that it had
+        // version 1, and no length
+        id.symlink_metadata().ok()?;
+        let data = fs::read(record_path(id)?).ok()?;
+        let number = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
+        let path = match number(0)? {
+            1 => data.get(24..)?,
+            2 => data.get(28..)?,
+            _ => return None,
+        };
+        let path: Vec<u16> = (path.as_chunks::<2>().0.iter())
+            .map(|&unit| u16::from_le_bytes(unit))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        // in 100 ns since 1601
+        const EPOCH: u64 = 116_444_736_000_000_000;
+        Some(Record {
+            id: id.to_path_buf(),
+            original: OsString::from_wide(&path).into(),
+            time: (number(16)?.checked_sub(EPOCH)? / 10_000_000) as i64,
+        })
+    }
+}
+
+/// Where the record of the item at `id` in the bin is
+fn record_path(id: &Path) -> Option<PathBuf> {
+    let name = id.file_name()?.to_str()?;
+    Some(id.with_file_name(format!("$I{}", name.strip_prefix("$R")?)))
+}
+
+/// The record of what was just trashed from `path`, since `start`: of the item that `is_it` says
+/// is the file that was there, or if it says so of none, the newest from there (on a disk where a
+/// file that moves can not be told). `parent` is the dir `path` is in, canonical
+pub(crate) fn just_trashed(
+    path: &Path,
+    parent: &Path,
+    start: SystemTime,
+    is_it: impl Fn(&Path) -> bool,
+) -> Option<Record> {
+    let root = Volume::of(parent)?.root;
+    let root = PathBuf::from(OsString::from_wide(root.split(|&unit| unit == 0).next()?));
+    // as it is on disk (`$Recycle.Bin` on the system's drive), as the shell has it
+    let bin = dunce::canonicalize(root.join("$RECYCLE.BIN")).ok()?;
+    let items = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+    // each user's is in a dir of its own, which the others can not read, but on a disk without
+    // permissions (exFAT)
+    let of_users = (items(&bin))
+        .filter(|item| item.file_name().to_string_lossy().starts_with("S-"))
+        .map(|item| item.path());
+    // when it may be written, on a disk that keeps that to 2 s
+    let start = start - Duration::from_secs(3);
+    let mut new: Vec<(SystemTime, PathBuf)> = (of_users.chain([bin.clone()]))
+        .flat_map(|dir| items(&dir).collect::<Vec<_>>())
+        .filter_map(|item| {
+            let rest = item.file_name().to_str()?.strip_prefix("$I")?.to_string();
+            let made = item.metadata().ok()?.created().ok()?;
+            (made >= start).then(|| (made, item.path().with_file_name(format!("$R{rest}"))))
+        })
+        .collect();
+    new.sort();
+    let ids = || new.iter().rev().map(|(_, id)| id);
+    if let Some(record) = ids().find(|id| is_it(id)).and_then(|id| Record::of(id)) {
+        return Some(record);
+    }
+    ids().filter_map(|id| Record::of(id)).find(|record| {
+        let dir = record.original.parent().map(fs::canonicalize);
+        record.original.file_name() == path.file_name()
+            && dir.is_some_and(|dir| dir.is_ok_and(|dir| dir == parent))
+    })
+}
+
 /// Move the item at `id` in the bin back to `original`, which must be free
 /// Not by the shell, which can not put anything where the path is too long for it, though the bin
 /// may have taken it from there (see [`LONGEST`])
@@ -255,10 +342,8 @@ pub(crate) fn put_back(id: &Path, original: &Path) -> io::Result<()> {
     crate::apply::rename_to_free(id, original)?;
     // as far as it can: it is back
     inherit(original);
-    // what the bin keeps with the item: where it was, and when it was trashed
-    let name = id.file_name().map(|name| name.to_string_lossy());
-    if let Some(rest) = name.as_deref().and_then(|name| name.strip_prefix("$R")) {
-        let _ = fs::remove_file(id.with_file_name(format!("$I{rest}")));
+    if let Some(record) = record_path(id) {
+        let _ = fs::remove_file(record);
     }
     Ok(())
 }

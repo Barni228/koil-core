@@ -2897,6 +2897,36 @@ fn test_no_recycle_bin_where_it_is_off_or_small() {
     check_refused_by_the_bin(temp.path());
 }
 
+/// What the bin keeps with an item on Windows is read as the shell's list of it says, which koil
+/// did for each item before, listing all of the bins each time
+#[cfg(windows)]
+#[test]
+fn test_records_of_the_recycle_bin() {
+    use crate::recycle::Record;
+    let temp = test_temp_dir();
+    let undos = ["a", "b", "dir"].map(|name| {
+        let undo = Action::DeleteFile(temp.path().join(name)).run();
+        undo.unwrap().unwrap()
+    });
+    let listed = ::trash::os_limited::list().unwrap();
+    for undo in &undos {
+        let Undo::Restore(trashed) = undo else {
+            panic!("{undo:?}");
+        };
+        let kept = serde_json::to_value(trashed).unwrap();
+        let id = kept["id"].as_str().unwrap();
+        let item = listed.iter().find(|item| item.id == id).unwrap();
+        let record = Record::of(Path::new(id)).unwrap();
+        assert_eq!(item.original_path(), record.original);
+        assert_eq!(item.time_deleted, record.time);
+        assert_eq!(kept["stamp"], record.time);
+        undo.run().unwrap();
+        // nothing is left of it there
+        assert!(Record::of(Path::new(id)).is_none());
+        assert!(!Path::new(&id.replace("$R", "$I")).exists());
+    }
+}
+
 /// The trash names a file as Explorer shows it, without an extension it hides (always a
 /// shortcut's, and by default each it knows), so what was trashed was not found there: the
 /// apply failed on it, and it could not be undone

@@ -284,6 +284,8 @@ mod platform {
     pub(crate) type Stamp = i64;
 
     #[cfg(windows)]
+    use crate::recycle;
+    #[cfg(windows)]
     pub(super) use crate::recycle::{has_bin, takes as has_trash};
 
     /// The freedesktop trash has one on every volume (the home trash, or one at its top
@@ -310,6 +312,12 @@ mod platform {
         // the item that came from `path` and is the file that was there, as the trash gives
         // those trashed within a second the same time; or the newest, if that can't be told
         // (a trash on another disk, which it was copied to)
+        #[cfg(windows)]
+        if let Some(record) = recycle::just_trashed(path, &parent, start, |id| {
+            numbers.is_some() && file_numbers(id).ok() == numbers
+        }) {
+            return Ok((record.id, Some(record.time)));
+        }
         let items = list().map_err(io::Error::other)?;
         items
             .into_iter()
@@ -326,19 +334,25 @@ mod platform {
             .ok_or_else(|| io::Error::other("Can't find the trashed item in the trash"))
     }
 
+    #[cfg(windows)]
+    pub fn restore(trashed: &Trashed) -> io::Result<()> {
+        if !Contents::default().has(trashed) {
+            return Err(not_in_trash(trashed));
+        }
+        retry(
+            || recycle::put_back(&trashed.id, &trashed.original),
+            crate::apply::in_use,
+        )
+    }
+
+    #[cfg(not(windows))]
     pub fn restore(trashed: &Trashed) -> io::Result<()> {
         let items = list().map_err(io::Error::other)?;
         let item: TrashItem = items
             .into_iter()
             .find(|item| item.id == trashed.id.as_os_str() && same(stamp(item), trashed))
             .ok_or_else(|| not_in_trash(trashed))?;
-        #[cfg(windows)]
-        return retry(
-            || crate::recycle::put_back(Path::new(&item.id), &trashed.original),
-            crate::apply::in_use,
-        );
         // what is at its path then is never overwritten: `restore_all` fails on it
-        #[cfg(not(windows))]
         trash::os_limited::restore_all([item]).map_err(io::Error::other)
     }
 
@@ -451,7 +465,8 @@ mod platform {
     }
 
     /// Tells whether items are still in the trash, so [`restore`] can bring them back
-    /// The trash is listed once, on the first item asked about
+    /// The trash is listed once, on the first item asked about whose record can not be read
+    /// (only Windows' is, see [`recycle::Record`])
     #[derive(Default)]
     pub struct Contents {
         /// The items' stamps by their IDs, `None` if it can not be listed, then every item
@@ -461,6 +476,13 @@ mod platform {
 
     impl Contents {
         pub fn has(&self, trashed: &Trashed) -> bool {
+            #[cfg(windows)]
+            if let Some(record) = recycle::Record::of(&trashed.id) {
+                return same(Some(record.time), trashed);
+            }
+            if cfg!(windows) && !on_disk(&trashed.id) {
+                return false;
+            }
             let ids = self.ids.get_or_init(|| {
                 let items = list().ok()?;
                 Some(
