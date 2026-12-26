@@ -450,11 +450,6 @@ impl Koil {
             }
         }
 
-        let entry_at = |index: usize, path: &Path| Entry {
-            id: Some(to_id(index)),
-            name: with_slashes(path.strip_prefix(&dir).unwrap_or(path)),
-            is_dir: path.is_dir(),
-        };
         let mut edits = Vec::new();
         let mut conflicts = Vec::new();
         for (&index, intent) in &intents {
@@ -500,7 +495,7 @@ impl Koil {
                 }
                 Some(now) if intent.stays => {
                     if in_listing {
-                        let to = entry_at(index, &now);
+                        let to = self.entry_on_disk(index);
                         let renamed = now != intent.path || to.is_dir != intent.is_dir;
                         for &e in same.iter().filter(|_| renamed) {
                             let from = e.clone();
@@ -528,7 +523,7 @@ impl Koil {
                 Some(now) if !direct.contains(&index) || wants(&now) => {}
                 Some(now) if intent.targets.is_empty() => {
                     if in_listing {
-                        edits.push(Edit::Add(entry_at(index, &now)));
+                        edits.push(Edit::Add(self.entry_on_disk(index)));
                     }
                     self.forget_change(index);
                     conflicts.push(conflict(ConflictKind::Deleted, Some(now)));
@@ -551,7 +546,7 @@ impl Koil {
             appeared.sort_by(|&a, &b| self.ids[a].cmp(&self.ids[b]));
             for index in appeared {
                 let path = &self.ids[index];
-                let entry = entry_at(index, path);
+                let entry = self.entry_on_disk(index);
                 match created.get(path) {
                     // the new entry user wrote is on disk now
                     Some(new) if new.is_dir == entry.is_dir => edits.push(Edit::Change {
@@ -598,6 +593,17 @@ impl Koil {
             moved,
             warning,
         })
+    }
+
+    /// The entry of `index` in the listing, as it is on disk now: whether it is a dir is known from
+    /// the walk that listed it, as asking the disk for each takes most of a [`Koil::sync`]
+    fn entry_on_disk(&self, index: usize) -> Entry {
+        let path = &self.ids[index];
+        Entry {
+            id: Some(to_id(index)),
+            name: with_slashes(path.strip_prefix(&self.current_dir).unwrap_or(path)),
+            is_dir: self.is_dir_at(index),
+        }
     }
 
     /// The diff, and what is kept of those before it for user's undo

@@ -774,3 +774,19 @@ fn test_sync_same_tick_open_dir() {
     assert!(!koil.sync(&[]).unwrap().moved);
     assert_eq!(root.join("d2"), koil.current_dir());
 }
+
+/// What the walk read is not asked of the disk again, for each entry one after another, which took
+/// nearly all of a sync: 0.7 s for 20,000 files on Windows, where reading them took 0.04
+/// Shown by a dir that Windows reads as another when it is asked by its path
+#[cfg(windows)]
+#[test]
+fn test_sync_asks_nothing_twice() {
+    let (_tmp, root) = setup();
+    fs::create_dir(crate::recycle::as_written(&root.join("y."))).unwrap();
+    let mut koil = open(&root);
+    let entries = koil.listing();
+    let y = keep(&koil, "y./");
+    assert!(y.is_dir && entries.contains(&y));
+    let synced = koil.sync(&entries).unwrap();
+    assert_eq!(Vec::<Edit>::new(), synced.edits);
+}
