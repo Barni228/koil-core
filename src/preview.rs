@@ -3,6 +3,7 @@
 //! at each key without walking it again ([`FindIndex`])
 
 use crate::diff::Diff;
+use crate::disk::{is_dir as is_dir_at, real};
 use crate::find::Find;
 use crate::pattern::{BACKTRACK_LIMIT, Pattern, View, Walked, match_text};
 use crate::sort::{Metadata, OnDisk, SortBy};
@@ -154,7 +155,7 @@ impl Found for Indexed<'_> {
     }
 
     fn metadata(&self) -> Option<fs::Metadata> {
-        self.0.path(self.1).symlink_metadata().ok()
+        real(&self.0.path(self.1)).symlink_metadata().ok()
     }
 }
 
@@ -199,7 +200,7 @@ impl<'k, T: Found> Best<'k, T> {
                 (meta, meta.map_or(is_dir, |meta| meta.is_dir))
             }
             // as in `Metadata`, a link to a dir is a dir
-            false => (None, is_dir || is_link && found.path().is_dir()),
+            false => (None, is_dir || is_link && is_dir_at(&found.path())),
         };
         let (entry, disk) = self.koil.found_entry(name, is_dir, meta, self.ranks);
         self.kept.push((entry, disk, found));
@@ -470,7 +471,7 @@ impl Koil {
         let seen: Walked = (found.into_iter())
             .filter_map(|Indexed(index, at)| {
                 let path = index.path(at);
-                let meta = path.symlink_metadata().ok()?;
+                let meta = real(&path).symlink_metadata().ok()?;
                 let seen = Seen::new(&path, &meta, by, &koil.settings);
                 Some((path, Some(seen)))
             })

@@ -40,7 +40,7 @@ pub(crate) fn numbers_in(dir: &Path) -> HashMap<OsString, u64> {
     let file = OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir);
+        .open(crate::disk::real(dir));
     let Some(file) = file.ok().filter(keeps_numbers) else {
         return numbers;
     };

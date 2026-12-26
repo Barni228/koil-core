@@ -1014,7 +1014,7 @@ impl LeftOut {
         use std::os::windows::fs::MetadataExt;
         let hides = |dir: &Path| {
             !dir.file_name().is_some_and(is_hidden)
-                && (self.base.join(dir).symlink_metadata())
+                && (crate::disk::real(&self.base.join(dir)).symlink_metadata())
                     .is_ok_and(|meta| meta.file_attributes() & HIDDEN != 0)
         };
         // from the top, as most of what changes in a home dir is in the first one
@@ -1380,6 +1380,10 @@ impl Koil {
             let first = apart && !inside.load(Ordering::Relaxed);
             let dir = (is_dir && first).then(|| item.path().to_path_buf());
             let (can_show, enters) = left_out.walks(&item, is_dir);
+            // Windows would read a dir like `x.` as another, `x`, whose paths it would give then
+            #[cfg(windows)]
+            let enters = enters
+                && (!is_dir || crate::recycle::reads_as_written(Path::new(item.file_name())));
             let skip_inside =
                 is_dir && (!enters || prune.as_ref().is_some_and(|p| p.skips_inside(item.path())));
             // also one that is left out, as it was read too

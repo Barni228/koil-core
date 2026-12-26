@@ -1,6 +1,7 @@
 //! Reading a location as it is written, like a shell reads a path, see
 //! [`Koil::read_location`] and [`Koil::complete`]
 
+use crate::disk::{is_dir, real};
 use crate::drives::{
     DRIVES, drive_names, drive_root, in_drives, is_drive_root, is_drives, starts_drive,
 };
@@ -310,7 +311,7 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 /// `path` (on disk) canonicalized, on Windows without the `\\?\` that `canonicalize` puts
 /// before it, where it reads the same without: [`dunce`]'s, and a share's (see [`plain_unc`])
 fn canonical(path: &Path) -> io::Result<PathBuf> {
-    let path = dunce::canonicalize(path)?;
+    let path = dunce::canonicalize(real(path))?;
     #[cfg(windows)]
     let path = plain_unc(&path).unwrap_or(path);
     Ok(path)
@@ -536,7 +537,7 @@ impl Koil {
         let items = walk.flatten().filter(|item| item.depth() == 1);
         let mut names: BTreeMap<String, bool> = items
             .filter_map(|item| {
-                let is_dir = item.path().is_dir();
+                let is_dir = is_dir(item.path());
                 let shown = is_dir || files && item.path().is_file();
                 item.file_name().to_str().filter(|_| shown)?;
                 Some((shown_name(Path::new(item.file_name())), is_dir))

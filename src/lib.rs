@@ -1590,7 +1590,7 @@ impl Koil {
                 if let Undo::Trash(path) | Undo::Rename(path, _) = step {
                     removed.insert(path.clone());
                     // before it is gone from there
-                    was_dir = path.is_dir();
+                    was_dir = disk::is_dir(path);
                 }
                 if let Some(Recorder(record)) = &self.record {
                     record(&Ran::Undoing {
@@ -1874,7 +1874,7 @@ impl Koil {
     fn is_dir(&self, path: &Path) -> bool {
         match in_drives(path) {
             true => is_drives(path),
-            false => path.is_dir() || self.diff.creates_dir(path),
+            false => disk::is_dir(path) || self.diff.creates_dir(path),
         }
     }
 
@@ -1890,7 +1890,7 @@ impl Koil {
         {
             return OpenError::Io(error);
         }
-        let exists = !in_drives(&first) && first.exists();
+        let exists = !in_drives(&first) && disk::real(&first).exists();
         match exists || self.diff.without_id.get(&first) == Some(&false) {
             true => OpenError::NotADirectory(first),
             false => OpenError::NotFound(first),

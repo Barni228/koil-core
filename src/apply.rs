@@ -1,3 +1,4 @@
+use crate::disk::{self, real};
 use crate::spelling::Spelling;
 use crate::trash::{self, Contents, Trashed};
 use crate::{Action, on_disk, rebase, shown};
@@ -27,16 +28,16 @@ impl Action {
     pub fn run(&self) -> io::Result<Option<Undo>> {
         let undo = match self {
             Action::CreateFile(n) => {
-                fs::File::create_new(n)?;
+                fs::File::create_new(real(n))?;
                 Undo::Trash(n.clone())
             }
             Action::CreateDir(n) => {
                 // `mkdir -p` does nothing if it is already there, so there is nothing to revert
-                if n.is_dir() {
+                if disk::is_dir(n) {
                     return Ok(None);
                 }
                 let first = first_missing(n);
-                fs::create_dir_all(n)?;
+                fs::create_dir_all(real(n))?;
                 Undo::Trash(first)
             }
             Action::DeleteFile(n) | Action::DeleteDir(n) => Undo::Restore(trash::trash(n)?),
@@ -64,7 +65,7 @@ impl Action {
     pub(crate) fn undo_ahead(&self) -> Option<Undo> {
         match self {
             Action::CreateFile(n) | Action::Copy(_, n) => Some(Undo::Trash(n.clone())),
-            Action::CreateDir(n) => (!n.is_dir()).then(|| Undo::Trash(first_missing(n))),
+            Action::CreateDir(n) => (!disk::is_dir(n)).then(|| Undo::Trash(first_missing(n))),
             Action::Rename(s, d) => Some(Undo::Rename(d.clone(), s.clone())),
             Action::DeleteFile(_) | Action::DeleteDir(_) => None,
         }
@@ -272,9 +273,7 @@ impl<'a> ForGood<'a> {
 /// user said so: a dir with everything in it, a link itself
 /// On Windows by its path as it is written: `x.` there, not `x`, which Windows reads it as
 pub(crate) fn delete_for_good(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    let path = &crate::recycle::as_written(path);
-    remove(path, &mut false)
+    remove(&real(path), &mut false)
 }
 
 /// Why an [`Undo`] step can not run now (see [`Undoable::blocked`](crate::Undoable::blocked))
@@ -550,7 +549,7 @@ pub(crate) fn in_use(err: &io::Error) -> bool {
 /// What a step fails with once Windows refused it for too long (see [`in_use`]): it does not say
 /// which program has what open, nor of a dir that it is that at all, but `Access is denied`
 pub(crate) fn is_in_use(path: &Path) -> io::Error {
-    let what = match path.is_dir() {
+    let what = match disk::is_dir(path) {
         true => ", or something in it,",
         false => "",
     };
@@ -576,7 +575,7 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
         || {
             // on case insensitive filesystems `a -> A` sees `A` as taken, but it is `a` itself
             match on_disk(dst) {
-                true if same_entry(src, dst)? => fs::rename(src, dst),
+                true if same_entry(src, dst)? => fs::rename(real(src), real(dst)),
                 true => Err(already_exists(dst)),
                 false => rename_to_free(src, dst),
             }
@@ -671,6 +670,7 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 /// if nothing of it can be removed (it is on a disk that can only be read, or on Windows,
 /// something in it is open)
 pub(crate) fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
+    let (src, dst) = (&*real(src), &*real(dst));
     copy_whole(src, dst, true)?;
     let mut removed = false;
     let Err(err) = remove_source(src, &mut removed) else {
@@ -778,6 +778,7 @@ fn remove_writable(path: &Path, meta: &fs::Metadata, removed: &mut bool) -> io::
 /// that is removed, so a part of a dir is not taken for a copy of it, and the same copy can be
 /// made again once what stopped it is gone (a full disk, a file that can not be read)
 fn copy_whole(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
+    let (src, dst) = (&*real(src), &*real(dst));
     // before anything is copied, so what is removed below is only what was copied
     if on_disk(dst) {
         return Err(already_exists(dst));
@@ -1068,7 +1069,7 @@ pub(crate) fn same_entry(a: &Path, b: &Path) -> io::Result<bool> {
     }
     // two names, if the dir has both of them as they are written
     let mut found = 0;
-    for item in fs::read_dir(dir_a)? {
+    for item in fs::read_dir(real(&dir_a))? {
         let name = item?.file_name();
         found += usize::from([a, b].iter().any(|p| p.file_name() == Some(&name)));
     }
@@ -1168,7 +1169,7 @@ pub(crate) fn open_itself(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .access_mode(0)
         .custom_flags(FLAGS)
-        .open(path)
+        .open(real(path))
 }
 
 /// True if `dst` is inside `src`, a dir (not a symlink to one), so copying or moving `src` to

@@ -4371,3 +4371,90 @@ fn test_unchanged_name_not_unicode() {
         koil.compute_actions()
     );
 }
+
+/// Names that Windows reads as another, which WSL, Git or a zip can make: `x.` and `x ` as `x`,
+/// and `...` as the dir it is in. koil listed what is in `x` for `x.`, or said it is not there
+#[cfg(windows)]
+#[test]
+fn test_names_windows_misreads() {
+    use crate::recycle::as_written;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let real = |path: &str| as_written(&root.join(path));
+    for dir in ["x", "x.", "x ", "y."] {
+        fs::create_dir(real(dir)).unwrap();
+        fs::write(real(dir).join("a"), dir).unwrap();
+        fs::write(real(dir).join(format!("of-{}", dir.len())), dir).unwrap();
+    }
+    fs::write(real("..."), "dots").unwrap();
+    let settings = Settings {
+        show_hidden: true,
+        ..Settings::default()
+    };
+    let mut koil = Koil::default();
+    koil.open_with(&root, settings).unwrap();
+    let names = |koil: &Koil| -> Vec<String> {
+        (koil.listing().iter())
+            .map(|e| format!("{}{}", e.name.display(), if e.is_dir { "/" } else { "" }))
+            .collect()
+    };
+    assert_eq!(["x/", "x /", "x./", "y./", "..."].as_slice(), names(&koil));
+
+    // each opens as itself, and `..` leaves it
+    for (dir, inside) in [
+        ("x", "of-1"),
+        ("x.", "of-2"),
+        ("x ", "of-2"),
+        ("y.", "of-2"),
+    ] {
+        koil.open(root.join(dir)).unwrap();
+        assert_eq!(["a", inside].as_slice(), names(&koil), "{dir}");
+        let text = fs::read_to_string(koil.current_dir().join("a")).unwrap();
+        assert_eq!(dir, text);
+        koil.open("..").unwrap();
+        assert_eq!(root, koil.current_dir());
+    }
+    // what is in them is not listed as what is in the other
+    koil.open("**/*").unwrap();
+    let found = names(&koil);
+    assert!(
+        found.contains(&"x/of-1".into()) && found.contains(&"x./".into()),
+        "{found:?}"
+    );
+    assert!(!found.contains(&"x./of-1".into()), "{found:?}");
+    koil.open(&root).unwrap();
+
+    // a file and a dir made in `x.`, a copy, `...` renamed, and `x.` renamed, then all undone
+    let apply = |koil: &mut Koil, changed: Vec<Entry>, left_out: &[&str]| {
+        let mut entries = koil.listing();
+        entries.retain(|e| !left_out.iter().any(|n| e.name == Path::new(n)));
+        entries.extend(changed);
+        koil.update(&entries).unwrap();
+        koil.apply().unwrap();
+    };
+    let copy = with_id(id(&koil, "y."), "z");
+    let dots = with_id(id(&koil, "..."), "dots");
+    let made = ["x./new", "x./sub/"].map(without_id);
+    let changed = made.into_iter().chain([copy, dots]).collect();
+    apply(&mut koil, changed, &["..."]);
+    assert!(real("x.").join("new").is_file() && real("x.").join("sub").is_dir());
+    assert!(!real("x").join("new").exists());
+    assert_eq!("y.", fs::read_to_string(root.join("z/a")).unwrap());
+    assert_eq!("dots", fs::read_to_string(root.join("dots")).unwrap());
+    let renamed = with_id(id(&koil, "x."), "q");
+    apply(&mut koil, vec![renamed], &["x."]);
+    assert_eq!("x.", fs::read_to_string(root.join("q/a")).unwrap());
+    // `x` is there, but not at `x.`
+    koil.undo().unwrap();
+    assert_eq!("x.", fs::read_to_string(real("x.").join("a")).unwrap());
+    assert_eq!("x", fs::read_to_string(root.join("x/a")).unwrap());
+
+    // followed as it changes on disk
+    koil.open(root.join("x.")).unwrap();
+    let entries = koil.listing();
+    let a = keep(&koil, "a");
+    fs::rename(real("x.").join("a"), real("x.").join("b")).unwrap();
+    let synced = koil.sync(&entries).unwrap();
+    let to = with_id(a.id.unwrap(), "b");
+    assert_eq!(vec![Edit::Change { from: a, to }], synced.edits);
+}

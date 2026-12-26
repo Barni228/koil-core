@@ -37,7 +37,7 @@ pub(crate) fn has_bin(path: &Path) -> bool {
 pub(crate) fn takes(path: &Path) -> bool {
     let place = Place::of(path);
     place.bin.is_some_and(|most| {
-        shell_reads(path) && length(path, &place.dir) <= LONGEST && at_most(path, most)
+        reads_as_written(path) && length(path, &place.dir) <= LONGEST && at_most(path, most)
     })
 }
 
@@ -175,24 +175,29 @@ pub(crate) fn default_capacity(size: u64) -> u64 {
     first / 10 + (size - first) / 20
 }
 
-/// Whether the shell reads `path` as it is: it takes a dot or a space off the end of a name,
-/// which is another file then, and some names for devices, also with an extension (`nul.txt`)
-/// A `\\?\` path can have them, which other programs write
-fn shell_reads(path: &Path) -> bool {
+/// Whether Windows, and its shell, read `path` as it is: they take a dot or a space off the end of
+/// a name, which is another file then, and some names for devices, also with an extension
+/// (`nul.txt`)
+/// A `\\?\` path can have them, which other programs write (see [`disk::real`](crate::disk::real))
+/// By its bytes, as each path that koil asks the disk about is looked at
+pub(crate) fn reads_as_written(path: &Path) -> bool {
     path.components().all(|part| {
         let Component::Normal(name) = part else {
             return true;
         };
-        let name = name.to_string_lossy();
-        let stem = name.split('.').next().unwrap_or_default().trim_end();
-        let stem = stem.to_uppercase();
-        let is_device = match stem.strip_prefix("COM").or(stem.strip_prefix("LPT")) {
-            Some(number) => {
-                ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(&number)
-            }
-            None => ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()),
+        let name = name.as_encoded_bytes();
+        let stem = name.split(|&b| b == b'.').next().unwrap_or_default();
+        let stem = stem.trim_ascii_end();
+        let is = |device: &str| stem.eq_ignore_ascii_case(device.as_bytes());
+        let is_device = match stem.split_at_checked(3) {
+            Some((kind, [b'1'..=b'9'] | [0xC2, 0xB9 | 0xB2 | 0xB3])) => ["COM", "LPT"]
+                .iter()
+                .any(|port| kind.eq_ignore_ascii_case(port.as_bytes())),
+            _ => ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+                .into_iter()
+                .any(is),
         };
-        !is_device && !name.ends_with(['.', ' '])
+        !is_device && !matches!(name.last(), Some(b'.' | b' '))
     })
 }
 

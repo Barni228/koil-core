@@ -3,6 +3,7 @@
 //! or as two (macOS). What is on disk tells itself (see [`crate::apply::same_entry`]), and this
 //! tells for paths that are not there yet, or not anymore
 
+use crate::disk;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -86,7 +87,9 @@ impl Spelling {
             let next = written.join(part);
             written = match parts.peek() {
                 None => next,
-                Some(_) if next.is_dir() => self.name_on_disk(&written, &next).unwrap_or(next),
+                Some(_) if disk::is_dir(&next) => {
+                    self.name_on_disk(&written, &next).unwrap_or(next)
+                }
                 Some(_) => made(&self.key(&next)).unwrap_or(next),
             };
         }
@@ -96,8 +99,8 @@ impl Spelling {
     /// `path`, which is in `dir`, with its name as `dir` has it
     fn name_on_disk(&self, dir: &Path, path: &Path) -> Option<PathBuf> {
         let mut found = None;
-        for item in fs::read_dir(dir).ok()?.flatten() {
-            let item = item.path();
+        for item in fs::read_dir(disk::real(dir)).ok()?.flatten() {
+            let item = dir.join(item.file_name());
             if item == path {
                 return Some(item);
             }
@@ -120,7 +123,7 @@ impl Spelling {
             return rule;
         }
         // a dir that is not there yet is like the one it will be in
-        let rule = match dir.is_dir() {
+        let rule = match disk::is_dir(dir) {
             true => rule_in(dir),
             false => self.rule(dir),
         };

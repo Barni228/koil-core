@@ -23,7 +23,7 @@ pub(crate) struct FileKey(u64, u64, u64);
 impl FileKey {
     /// The key of what is at `path` (of the link itself, for a link)
     pub(crate) fn at(path: &Path) -> Option<FileKey> {
-        let key = FileKey::of(&path.symlink_metadata().ok()?)?;
+        let key = FileKey::of(&disk::real(path).symlink_metadata().ok()?)?;
         #[cfg(windows)]
         let key = key.numbered(crate::numbers::number_at(path));
         Some(key)
@@ -477,7 +477,7 @@ impl Koil {
                 kind,
                 id: to_id(index),
                 from: intent.path.clone(),
-                is_dir: to.as_ref().map_or(intent.is_dir, |to| to.is_dir()),
+                is_dir: to.as_ref().map_or(intent.is_dir, |to| disk::is_dir(to)),
                 to,
                 listed: changed.iter().map(|&e| e.clone()).collect(),
                 elsewhere: elsewhere.clone(),
@@ -635,7 +635,7 @@ impl Koil {
         let is_dir = self
             .seen
             .get(&index)
-            .map_or_else(|| path.is_dir(), |s| s.meta.is_dir);
+            .map_or_else(|| disk::is_dir(&path), |s| s.meta.is_dir);
         let entries = written.get(&index).cloned().unwrap_or_default();
         // the diff's paths in the listing are of when it was last read, and `entries` are
         // what it has now
@@ -866,10 +866,10 @@ const NEAR_DIRS: usize = 256;
 /// (moved up)
 fn near(dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![dir.to_path_buf()];
-    if let Ok(items) = fs::read_dir(dir) {
+    if let Ok(items) = fs::read_dir(disk::real(dir)) {
         let inside = (items.flatten())
             .filter(|item| item.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|item| item.path())
+            .map(|item| dir.join(item.file_name()))
             .take(NEAR_DIRS + 1);
         let inside: Vec<PathBuf> = inside.collect();
         if inside.len() <= NEAR_DIRS {
@@ -896,12 +896,16 @@ fn keys_in(dir: &Path, known: &HashSet<&Path>) -> HashMap<FileKey, PathBuf> {
 fn read_keys(dir: &Path) -> impl Iterator<Item = (FileKey, PathBuf)> {
     #[cfg(windows)]
     let numbers = crate::numbers::numbers_in(dir);
-    let items = fs::read_dir(dir).into_iter().flatten().flatten();
+    let items = fs::read_dir(disk::real(dir))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let dir = dir.to_path_buf();
     items.filter_map(move |item| {
         let key = FileKey::of(&item.metadata().ok()?)?;
         #[cfg(windows)]
         let key = key.numbered(numbers.get(&item.file_name()).copied());
-        Some((key, item.path()))
+        Some((key, dir.join(item.file_name())))
     })
 }
 

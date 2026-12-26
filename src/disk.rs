@@ -4,6 +4,7 @@
 //! kinds in 1 us each. An update of a dir with 8,000 changes asked the disk 40,000 times
 
 use crate::drives::in_drives;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -39,6 +40,19 @@ struct Seen {
     asked: HashMap<PathBuf, usize>,
 }
 
+/// `path` for the system to read as it is written: on Windows, which takes a dot or a space off the
+/// end of a name, and some names for devices, one that it would read as another path starts with
+/// `\\?\` (`x.`, which is `x` otherwise, or `aux`)
+/// Every path that koil gives the system goes through it, but those in a dir that is open, which
+/// starts with that already if it has to (see [`resolve`](crate::location::resolve))
+pub(crate) fn real(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if !crate::recycle::reads_as_written(path) {
+        return Cow::Owned(crate::recycle::as_written(path));
+    }
+    Cow::Borrowed(path)
+}
+
 thread_local! {
     static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
 }
@@ -71,7 +85,7 @@ pub(crate) fn on_disk(path: &Path) -> bool {
 /// [`Path::is_dir`]: also a link to one
 pub(crate) fn is_dir(path: &Path) -> bool {
     match kind_at(path) {
-        Some(Kind::Link) => path.is_dir(),
+        Some(Kind::Link) => real(path).is_dir(),
         kind => kind == Some(Kind::Dir),
     }
 }
@@ -82,7 +96,7 @@ pub(crate) fn is_dir_itself(path: &Path) -> bool {
 }
 
 fn kind_at(path: &Path) -> Option<Kind> {
-    let ask = || Some(path.symlink_metadata().ok()?.file_type().into());
+    let ask = || Some(real(path).symlink_metadata().ok()?.file_type().into());
     SEEN.with_borrow_mut(|seen| {
         let Some(seen) = seen else {
             return ask();
@@ -96,10 +110,10 @@ fn kind_at(path: &Path) -> Option<Kind> {
             if *asked == MANY {
                 // what is not in it as it is written is asked about still: the disk may take it
                 // for one that is (in another case)
-                let items = fs::read_dir(dir).into_iter().flatten().flatten();
+                let items = fs::read_dir(real(dir)).into_iter().flatten().flatten();
                 let kinds = items.filter_map(|item| {
                     let kind = item.file_type().ok()?;
-                    Some((item.path(), Some(kind.into())))
+                    Some((dir.join(item.file_name()), Some(kind.into())))
                 });
                 seen.at.extend(kinds);
                 if let Some(&kind) = seen.at.get(path) {

@@ -1,5 +1,6 @@
 //! The order of the listing (see [`Sort`]), and what is on disk that it can be sorted by
 
+use crate::disk::real;
 use crate::find::{Find, Rank};
 use crate::{Entry, Id, Koil, Pattern, Settings, is_hidden};
 use serde::{Deserialize, Serialize};
@@ -193,6 +194,7 @@ impl Metadata {
         by: SortBy,
         settings: &Settings,
     ) -> Metadata {
+        let path = &*real(path);
         let is_dir = meta.is_dir() || meta.file_type().is_symlink() && path.is_dir();
         let shown = |name: &OsStr| settings.show_hidden || !is_hidden(name);
         let entries = (is_dir && by.counts_dirs())
@@ -214,7 +216,7 @@ impl Metadata {
 
     /// What is at `path` on disk now
     fn read(path: &Path, by: SortBy, settings: &Settings) -> Option<Metadata> {
-        let meta = path.symlink_metadata().ok()?;
+        let meta = real(path).symlink_metadata().ok()?;
         Some(Metadata::new(path, &meta, by, settings))
     }
 }
