@@ -4458,3 +4458,35 @@ fn test_names_windows_misreads() {
     let to = with_id(a.id.unwrap(), "b");
     assert_eq!(vec![Edit::Change { from: a, to }], synced.edits);
 }
+
+/// The `\\?\` that a dir with such a name has before it is never shown, and what is shown opens it
+#[cfg(windows)]
+#[test]
+fn test_verbatim_not_shown() {
+    let shown = |path: &str| with_slashes(Path::new(path));
+    assert_eq!(Path::new("C:/a/x."), shown(r"\\?\C:\a\x."));
+    assert_eq!(Path::new("C:/"), shown(r"\\?\C:\"));
+    assert_eq!(
+        Path::new("//nas/media/aux"),
+        shown(r"\\?\UNC\nas\media\aux")
+    );
+    // it has no other name
+    let volume = r"\\?\Volume{0-1}\a";
+    assert_eq!(Path::new(volume), shown(volume));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    for name in ["aux", "x."] {
+        let dir = crate::recycle::as_written(&root.join(name));
+        fs::create_dir(&dir).unwrap();
+        let mut koil = Koil::default();
+        koil.open(&dir).unwrap();
+        assert_eq!(dir, koil.current_dir());
+        let location = koil.location();
+        assert_eq!(with_slashes(&root).join(name), with_slashes(&location));
+        assert!(!location.to_string_lossy().contains('\\'), "{location:?}");
+        koil.open(&root).unwrap();
+        koil.open(&location).unwrap();
+        assert_eq!(dir, koil.current_dir());
+    }
+}

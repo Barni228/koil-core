@@ -11,7 +11,7 @@ use crate::sync::{FileKey, Seen};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf, is_separator};
+use std::path::{Component, Path, PathBuf, Prefix, is_separator};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -2515,14 +2515,25 @@ fn relative_path(name: &Path) -> Option<PathBuf> {
 /// `path` with `/` instead of `\` on Windows, where both are separators, as users write it:
 /// koil gives every path it shows that way (names, [`Koil::location`], and the paths in its
 /// messages), and a frontend should show the others like that too
-/// Not if it is verbatim (`\\?\`), where `/` is not a separator, or not Unicode
+/// Without the `\\?\` that a dir's path starts with where Windows would read a name in it as another
+/// (`x.`, `aux`), or it is too long without: koil reads it back as that dir (see
+/// [`Koil::read_location`])
+/// Not if it is not Unicode, or of a volume that has no other name (`\\?\Volume{…}`)
 pub fn with_slashes(path: &Path) -> PathBuf {
-    let verbatim =
-        matches!(path.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim());
-    match path.to_str() {
-        Some(s) if cfg!(windows) && !verbatim => s.replace('\\', "/").into(),
-        _ => path.to_path_buf(),
-    }
+    let Some(text) = path.to_str().filter(|_| cfg!(windows)) else {
+        return path.to_path_buf();
+    };
+    let prefix = match path.components().next() {
+        Some(Component::Prefix(prefix)) => Some(prefix.kind()),
+        _ => None,
+    };
+    let (start, rest) = match prefix {
+        Some(Prefix::VerbatimDisk(_)) => ("", &text[r"\\?\".len()..]),
+        Some(Prefix::VerbatimUNC(..)) => ("//", &text[r"\\?\UNC\".len()..]),
+        Some(Prefix::Verbatim(_)) => return path.to_path_buf(),
+        _ => ("", text),
+    };
+    format!("{start}{}", rest.replace('\\', "/")).into()
 }
 
 /// `path` as koil's messages show it, see [`with_slashes`]
