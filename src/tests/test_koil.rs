@@ -2186,6 +2186,76 @@ fn test_drives() {
     assert!(koil.shows_drives());
 }
 
+/// A drive that stands for a dir (`subst X: dir`), until it is dropped
+#[cfg(windows)]
+struct Subst(String);
+
+#[cfg(windows)]
+impl Subst {
+    fn of(dir: &Path) -> Subst {
+        let taken = |letter: &char| Path::new(&format!("{letter}:\\")).exists();
+        // another test may take one meanwhile, and then it fails
+        let made = ('E'..='Y').filter(|letter| !taken(letter)).find(|letter| {
+            let subst = std::process::Command::new("subst")
+                .arg(format!("{letter}:"))
+                .arg(dir)
+                .output();
+            subst.unwrap().status.success()
+        });
+        Subst(format!("{}:", made.expect("a letter is free")))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Subst {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("subst")
+            .args([self.0.as_str(), "/d"])
+            .output();
+    }
+}
+
+/// A drive that stands for a dir is that dir, not the root of the disk (or share) it is on, which
+/// `X:` alone, made canonical, left of it: `subst`'s, and a network drive for a dir in a share
+/// (one `subst` makes here, in the dir on a share that `KOIL_TEST_SHARE` names)
+#[cfg(windows)]
+#[test]
+fn test_drive_of_a_dir() {
+    let share = std::env::var_os("KOIL_TEST_SHARE").map(|dir| tempfile::tempdir_in(dir).unwrap());
+    for temp in [Some(tempfile::tempdir().unwrap()), share]
+        .into_iter()
+        .flatten()
+    {
+        let dir = temp.path().join("dir");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a"), "").unwrap();
+        let drive = Subst::of(&dir);
+        let mut koil = Koil::default();
+        koil.open(&dir).unwrap();
+        let dir = koil.current_dir().to_path_buf();
+
+        let name = &drive.0;
+        for (location, expected) in [
+            (format!("{name}\\"), dir.clone()),
+            (format!("{name}/"), dir.clone()),
+            (name.clone(), dir.clone()),
+            // as Enter on it in the drives opens it
+            (format!("/{name}"), dir.clone()),
+            (format!("{name}/sub"), dir.join("sub")),
+            (format!("/{name}/sub"), dir.join("sub")),
+            (format!("{name}/sub/.."), dir.clone()),
+        ] {
+            koil.open(test_path("dir")).unwrap();
+            koil.open(&location).unwrap();
+            assert_eq!(expected, koil.current_dir(), "{location}");
+        }
+        koil.open(format!("{name}/*")).unwrap();
+        assert_eq!(dir, koil.current_dir());
+        let names: Vec<_> = koil.listing().into_iter().map(|entry| entry.name).collect();
+        assert_eq!(vec![PathBuf::from("a")], names);
+    }
+}
+
 /// A share's verbatim path as users write it, unless it needs the `\\?\`
 #[cfg(windows)]
 #[test]

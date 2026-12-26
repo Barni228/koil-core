@@ -282,11 +282,15 @@ fn has_in_order(name: &str, part: &str) -> bool {
 /// On Windows, `..` of a drive's root is the drives (`/`, see
 /// [`Koil::shows_drives`](crate::Koil::shows_drives)), where a drive's name is its root (`/C:`
 /// is `C:\`), and anything else is nowhere (see [`in_drives`])
+/// A drive that stands for a dir (`subst`'s, or a network one for a dir in a share) is that dir
 pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for component in absolute(path)?.components() {
         match component {
             Component::CurDir => {}
+            // Not a dir without its root, which comes next: `X:` alone, where it stands for a dir,
+            // was that dir, and the root put after that the root of the disk it is on
+            Component::Prefix(_) => resolved.push(component),
             // above a drive's root are the drives
             Component::ParentDir if is_drive_root(&resolved) => resolved = PathBuf::from(DRIVES),
             // `resolved` is canonical (no symlinks), so `..` is just its parent
@@ -294,7 +298,12 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
                 resolved.pop();
             }
             Component::Normal(name) if in_drives(&resolved) => match drive_root(name) {
-                Some(root) if is_drives(&resolved) => resolved = root,
+                Some(root) if is_drives(&resolved) => {
+                    resolved = match on_disk(&root) {
+                        true => canonical(&root)?,
+                        false => root,
+                    }
+                }
                 _ => resolved.push(name),
             },
             c => {
