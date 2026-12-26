@@ -134,7 +134,7 @@ temporary name.
   (`Undo::Lost`); the rest of its apply still can be.
 - **Changes on disk.** `sync` reads the open dir again while the user is still editing,
   and returns how their listing should change to show what is on disk now: new entries,
-  gone ones, and renamed or moved ones (found by their inode, or creation time on Windows),
+  gone ones, and renamed or moved ones (found by their inode, or number on Windows),
   with the user's edits kept. Where a change on disk goes against an edit (a file the user
   deleted was renamed, say), it returns a `Conflict` for the frontend to ask about, and
   `resolve` takes the other way. `watched` says what a file watcher should watch.

@@ -26,31 +26,36 @@ fn mkdir(path: &Path) {
     own_key(path);
 }
 
-/// Gives what was just made at `path` a creation time of its own on Windows, where that is its
-/// key (see `FileKey`): files made in the same tick of the clock get the same one, and then
-/// koil can not tell them apart, which a test that follows a move does not expect
+/// Gives what was just made at `path` a creation time of its own on Windows, as files made in the
+/// same tick of the clock get the same one, and on a filesystem that keeps no number of a file's
+/// own (FAT) that is all koil can tell them by (see `FileKey`)
 pub(super) fn own_key(path: &Path) {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
         use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{Duration, SystemTime};
         static MADE: AtomicU64 = AtomicU64::new(0);
         // a millisecond apart, in 2020, so nothing else made by then has it
-        let made = MADE.fetch_add(1, Ordering::Relaxed);
-        let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-        let times = fs::FileTimes::new().set_created(created + Duration::from_millis(made));
-        // FILE_WRITE_ATTRIBUTES, which setting its times needs, and FILE_FLAG_BACKUP_SEMANTICS,
-        // which opening a dir needs
-        let file = fs::OpenOptions::new()
-            .access_mode(0x0100)
-            .custom_flags(0x0200_0000)
-            .open(path)
-            .unwrap();
-        file.set_times(times).unwrap();
+        set_created(path, MADE.fetch_add(1, Ordering::Relaxed));
     }
     #[cfg(not(windows))]
     let _ = path;
+}
+
+/// Makes when `path` was created some `millis` after a moment in 2020
+#[cfg(windows)]
+fn set_created(path: &Path, millis: u64) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    use std::time::{Duration, SystemTime};
+    let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let times = fs::FileTimes::new().set_created(created + Duration::from_millis(millis));
+    // FILE_WRITE_ATTRIBUTES, which setting its times needs, and FILE_FLAG_BACKUP_SEMANTICS,
+    // which opening a dir needs
+    let file = fs::OpenOptions::new()
+        .access_mode(0x0100)
+        .custom_flags(0x0200_0000)
+        .open(path)
+        .unwrap();
+    file.set_times(times).unwrap();
 }
 
 /// Koil with `dir` open
@@ -695,4 +700,77 @@ fn test_undo_after_another_koils_apply() {
     koil.undo().unwrap();
     assert!(root.join("a").exists() && koil.history().is_empty());
     assert!(koil.path_of(a).is_some());
+}
+
+/// Files made in the same tick of the clock (by a checkout, an unzip) have one creation time on
+/// Windows: one that is gone is not another that was near it all along, and one that is renamed is
+/// still found
+#[cfg(windows)]
+#[test]
+fn test_sync_same_tick() {
+    let (_tmp, root) = setup();
+    write(&root.join("d/twin"), "d/twin");
+    let same = 50_000_000;
+    for name in ["a", "d/twin"] {
+        set_created(&root.join(name), same);
+    }
+    let mut koil = open(&root);
+    let a = id(&koil, "a");
+    let entries = listing_with_a(&koil, Some(with_id(a, "mine")));
+    fs::remove_file(root.join("a")).unwrap();
+    let synced = koil.sync(&entries).unwrap();
+    assert_eq!(1, synced.conflicts.len());
+    assert_eq!(ConflictKind::Gone, synced.conflicts[0].kind);
+    assert_eq!(None, synced.conflicts[0].to);
+
+    let mut koil = open(&root);
+    write(&root.join("new"), "new");
+    for name in ["b", "new"] {
+        set_created(&root.join(name), same + 1);
+    }
+    koil.refresh().unwrap();
+    fs::rename(root.join("b"), root.join("b2")).unwrap();
+    let entries = koil.listing();
+    let b = keep(&koil, "b");
+    let synced = koil.sync(&entries).unwrap();
+    let renamed = Edit::Change {
+        to: with_id(b.id.unwrap(), "b2"),
+        from: b,
+    };
+    assert_eq!(vec![renamed], synced.edits);
+}
+
+/// Nor is the open dir, once it is gone, another dir that was made with it
+#[cfg(windows)]
+#[test]
+fn test_sync_same_tick_open_dir() {
+    let (_tmp, root) = setup();
+    fs::create_dir(root.join("twin")).unwrap();
+    write(&root.join("twin/a"), "twin/a");
+    write(&root.join("d/a"), "d/a");
+    for name in ["d", "twin"] {
+        set_created(&root.join(name), 60_000_000);
+    }
+    let mut koil = open(&root.join("d"));
+    let entries = koil.listing();
+    let mut other = open(&root.join("d"));
+    let changed = [with_id(id(&other, "a"), "mine"), keep(&other, "inside")];
+    other.update(&changed).unwrap();
+    fs::remove_dir_all(root.join("d")).unwrap();
+    assert!(koil.sync(&entries).unwrap().moved);
+    assert_eq!(root, koil.current_dir());
+    // with a change in it, it stays, but what was to be renamed is gone, and not the other's
+    let synced = other.sync(&changed).unwrap();
+    assert_eq!(ConflictKind::Gone, synced.conflicts[0].kind);
+    assert_eq!(root.join("d"), other.current_dir());
+
+    // renamed, it is still followed
+    fs::create_dir(root.join("d")).unwrap();
+    for name in ["d", "twin"] {
+        set_created(&root.join(name), 60_000_000);
+    }
+    let mut koil = open(&root.join("d"));
+    fs::rename(root.join("d"), root.join("d2")).unwrap();
+    assert!(!koil.sync(&[]).unwrap().moved);
+    assert_eq!(root.join("d2"), koil.current_dir());
 }

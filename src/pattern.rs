@@ -1446,7 +1446,12 @@ impl Koil {
 
     /// See [`seen_at`]
     pub(crate) fn seen_at(&self, items: Vec<DirEntry>) -> Walked {
-        seen_at(items, self.sort().by, &self.settings, || self.stopped())
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut walked = seen_at(items, self.sort().by, &self.settings, || self.stopped());
+        // what `Koil::sync` finds moved files by, which the walk does not read there
+        #[cfg(windows)]
+        crate::sync::number(&mut walked, || self.stopped());
+        walked
     }
 }
 

@@ -29,6 +29,8 @@ mod find;
 mod junction;
 mod location;
 mod names;
+#[cfg(windows)]
+mod numbers;
 mod pattern;
 #[cfg(windows)]
 mod permissions;
@@ -1764,7 +1766,7 @@ impl Koil {
         self.dirs_seen = match self.shows_drives() {
             true => Vec::new(),
             false => (self.current_dir.ancestors())
-                .filter_map(|dir| Some((dir.to_path_buf(), FileKey::at(dir)?)))
+                .filter_map(|dir| Some((dir.to_path_buf(), FileKey::of_dir(dir)?)))
                 .collect(),
         };
         self.current_listing.clear();

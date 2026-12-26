@@ -14,15 +14,41 @@ use std::{fs, io};
 
 /// What tells a file on disk apart from the others, and stays the same when it is renamed or
 /// moved within its filesystem: its device and inode on Unix, and when it was created, as a
-/// new file can get the inode of one that was just deleted; and on Windows when it was created
-/// and whether it is a dir, as its file index can only be read by opening it
+/// new file can get the inode of one that was just deleted; and on Windows when it was created,
+/// whether it is a dir, and its number, which is 0 where a file has none of its own (see
+/// [`FileKey::is_its_own`])
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct FileKey(u64, u64, u64);
 
 impl FileKey {
     /// The key of what is at `path` (of the link itself, for a link)
     pub(crate) fn at(path: &Path) -> Option<FileKey> {
-        FileKey::of(&path.symlink_metadata().ok()?)
+        let key = FileKey::of(&path.symlink_metadata().ok()?)?;
+        #[cfg(windows)]
+        let key = key.numbered(crate::numbers::number_at(path));
+        Some(key)
+    }
+
+    /// [`FileKey::at`] the dir `path`, to find it by once it is gone from there
+    /// `None` if nothing tells it apart from another dir where it is (see
+    /// [`FileKey::is_its_own`])
+    pub(crate) fn of_dir(path: &Path) -> Option<FileKey> {
+        let key = FileKey::at(path)?;
+        let has_twin = |dir: &Path| read_keys(dir).filter(|(other, _)| *other == key).count() > 1;
+        (key.is_its_own() || !path.parent().is_some_and(has_twin)).then_some(key)
+    }
+
+    /// Whether no other file can have this key: not on a disk where Windows keeps no number with a
+    /// file (FAT, exFAT, some shares), as then all that were made in the same tick of the clock (by
+    /// a checkout, an unzip) have one
+    fn is_its_own(self) -> bool {
+        cfg!(not(windows)) || self.2 != 0
+    }
+
+    /// This key, of a file with the number `number`, which its metadata does not have
+    #[cfg(windows)]
+    fn numbered(self, number: Option<u64>) -> FileKey {
+        FileKey(self.0, self.1, number.unwrap_or(0))
     }
 
     #[cfg(unix)]
@@ -76,6 +102,47 @@ impl Seen {
         Seen {
             key: FileKey::of(meta),
             meta: Metadata::new(path, meta, by, settings),
+        }
+    }
+}
+
+/// Gives the key of each of `walked` the number of its file, which the walk did not read, until
+/// `stopped`: each dir they are in is read for it, on threads if there are many
+#[cfg(windows)]
+pub(crate) fn number(walked: &mut crate::pattern::Walked, stopped: impl Fn() -> bool + Sync) {
+    let mut by_dir: HashMap<&Path, Vec<usize>> = HashMap::new();
+    for (i, (path, _)) in walked.iter().enumerate() {
+        if let Some(dir) = path.parent() {
+            by_dir.entry(dir).or_default().push(i);
+        }
+    }
+    let by_dir: Vec<(&Path, Vec<usize>)> = by_dir.into_iter().collect();
+    let read = |dirs: &[(&Path, Vec<usize>)]| -> Vec<(usize, u64)> {
+        let mut found = Vec::new();
+        for (dir, items) in dirs.iter().take_while(|_| !stopped()) {
+            let numbers = crate::numbers::numbers_in(dir);
+            let number = |&i: &usize| Some((i, *numbers.get(walked[i].0.file_name()?)?));
+            found.extend(items.iter().filter_map(number));
+        }
+        found
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let size = by_dir.len().div_ceil(threads).max(16);
+    let found: Vec<(usize, u64)> = match by_dir.len() <= size {
+        true => read(&by_dir),
+        false => std::thread::scope(|scope| {
+            let read = &read;
+            let reads: Vec<_> = (by_dir.chunks(size))
+                .map(|dirs| scope.spawn(move || read(dirs)))
+                .collect();
+            (reads.into_iter())
+                .flat_map(|read| read.join().unwrap())
+                .collect()
+        }),
+    };
+    for (i, number) in found {
+        if let Some(seen) = &mut walked[i].1 {
+            seen.key = seen.key.map(|key| key.numbered(Some(number)));
         }
     }
 }
@@ -221,8 +288,7 @@ impl Koil {
     /// [`Koil::watched`]), and return how `entries` should change to show it: the listing as
     /// user has it now, maybe edited, but not given to [`Koil::update`] yet
     /// A path that is gone, whose file is now somewhere else in the view or in the dir it was
-    /// in (the same device and inode on Unix, or creation time on Windows), was renamed or
-    /// moved there, and its ID follows it, with what is inside it and every change made to it
+    /// in (the same device and inode on Unix, or number on Windows), was renamed or moved there, and its ID follows it, with what is inside it and every change made to it
     /// A new path gets a new ID, and a path that is gone keeps its ID, which `update` rejects
     /// then ([`EntryErrorKind::NotOnDisk`](crate::EntryErrorKind::NotOnDisk))
     /// The open dir is followed too, if it (or a dir it is in) was renamed or moved within the
@@ -597,7 +663,9 @@ impl Koil {
     /// [`FileKey`]): to a new path in `paths` (the open view, as it is now), or else near the
     /// dir it was in (see [`near`]). One that was `listed` before is not where it was if it is
     /// not in `paths`
-    /// A key that two files share (see [`shared`]) is never followed, as it can be either
+    /// A key that two files share (see [`shared`]) is never followed, as it can be either, nor is
+    /// one that others can have (see [`FileKey::is_its_own`]) out of the view: what is found there
+    /// may have been there all along
     fn find_moved(
         &self,
         tracked: &BTreeSet<usize>,
@@ -647,7 +715,8 @@ impl Koil {
             if on_disk(path) {
                 continue;
             }
-            let (Some(key), Some(parent)) = (key_of(&index), path.parent()) else {
+            let key = key_of(&index).filter(|key| key.is_its_own());
+            let (Some(key), Some(parent)) = (key, path.parent()) else {
                 continue;
             };
             for dir in nears.entry(parent).or_insert_with(|| near(parent)) {
@@ -808,13 +877,8 @@ fn near(dir: &Path) -> Vec<PathBuf> {
 /// The key of each path in `dir` (not inside its dirs) that is not in `known`, but the keys
 /// that several share (see [`shared`])
 fn keys_in(dir: &Path, known: &HashSet<&Path>) -> HashMap<FileKey, PathBuf> {
-    let Ok(items) = fs::read_dir(dir) else {
-        return HashMap::new();
-    };
-    let keys: Vec<(FileKey, PathBuf)> = (items.flatten())
-        .map(|item| item.path())
-        .filter(|path| !known.contains(path.as_path()))
-        .filter_map(|path| Some((FileKey::at(&path)?, path)))
+    let keys: Vec<(FileKey, PathBuf)> = read_keys(dir)
+        .filter(|(_, path)| !known.contains(path.as_path()))
         .collect();
     let ambiguous = shared(keys.iter().map(|&(key, _)| key));
     (keys.into_iter())
@@ -822,9 +886,22 @@ fn keys_in(dir: &Path, known: &HashSet<&Path>) -> HashMap<FileKey, PathBuf> {
         .collect()
 }
 
+/// Each path in `dir` (not inside its dirs), with its key; none if it can not be read
+fn read_keys(dir: &Path) -> impl Iterator<Item = (FileKey, PathBuf)> {
+    #[cfg(windows)]
+    let numbers = crate::numbers::numbers_in(dir);
+    let items = fs::read_dir(dir).into_iter().flatten().flatten();
+    items.filter_map(move |item| {
+        let key = FileKey::of(&item.metadata().ok()?)?;
+        #[cfg(windows)]
+        let key = key.numbered(numbers.get(&item.file_name()).copied());
+        Some((key, item.path()))
+    })
+}
+
 /// The keys that more than one of `keys` has, which tell no file apart: hard links share one,
-/// and on Windows, where a key is when its file was created, so do files made in the same tick
-/// of the clock (by a checkout or an unzip, say)
+/// and where Windows keeps no number with a file, so do those made in the same tick of the clock
+/// (see [`FileKey::is_its_own`])
 fn shared(keys: impl IntoIterator<Item = FileKey>) -> HashSet<FileKey> {
     let mut once = HashSet::new();
     keys.into_iter().filter(|&key| !once.insert(key)).collect()
