@@ -174,7 +174,8 @@ pub struct Metadata {
     /// The size in bytes
     pub size: u64,
     /// How many entries a dir has (without hidden ones, unless [`Settings::show_hidden`] is on),
-    /// only counted when sorting by [`SortBy::Size`], [`SortBy::Disk`] or [`SortBy::Items`]
+    /// only counted when sorting by [`SortBy::Size`], [`SortBy::Disk`] or [`SortBy::Items`], and
+    /// not where a cloud (iCloud Drive, or one on Windows) would download them for it
     pub entries: Option<u64>,
     /// The space it takes on disk (see [`disk_size`]), only read when sorting by
     /// [`SortBy::Disk`]
@@ -196,9 +197,14 @@ impl Metadata {
         settings: &Settings,
     ) -> Metadata {
         let path = &*real(path);
-        let is_dir = meta.is_dir() || meta.file_type().is_symlink() && path.is_dir();
+        // what a link points to
+        let target = (meta.file_type().is_symlink())
+            .then(|| fs::metadata(path).ok())
+            .flatten();
+        let followed = target.as_ref().unwrap_or(meta);
+        let is_dir = followed.is_dir();
         let shown = |name: &OsStr| settings.show_hidden || !is_hidden(name);
-        let entries = (is_dir && by.counts_dirs())
+        let entries = (is_dir && by.counts_dirs() && !entries_elsewhere(followed))
             .then(|| fs::read_dir(path).ok())
             .flatten()
             .map(|entries| entries.flatten().filter(|e| shown(&e.file_name())).count() as u64);
@@ -220,6 +226,38 @@ impl Metadata {
         let meta = real(path).symlink_metadata().ok()?;
         Some(Metadata::new(path, &meta, by, settings))
     }
+}
+
+/// Whether the entries of the dir that `meta` is of are in a cloud still, so that reading it
+/// downloads them
+fn entries_elsewhere(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        is_elsewhere(meta.file_attributes())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        is_elsewhere(meta.st_flags())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// [`entries_elsewhere`], by the dir's attributes, or its flags on macOS
+#[cfg(any(windows, target_os = "macos"))]
+fn is_elsewhere(flags: u32) -> bool {
+    const ELSEWHERE: u32 = match cfg!(windows) {
+        // `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` and `FILE_ATTRIBUTE_RECALL_ON_OPEN`
+        true => 0x0040_0000 | 0x0004_0000,
+        // `SF_DATALESS`
+        false => 0x4000_0000,
+    };
+    flags & ELSEWHERE != 0
 }
 
 /// The space that what is at `path` (whose metadata, of the link itself for a link, is `meta`)
@@ -410,5 +448,24 @@ impl Koil {
                 false => order,
             }
         })
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    /// No dir here can be made one that is in a cloud, which only the system can, so their flags
+    /// are told apart alone: OneDrive's dirs, which have their entries here, and others
+    #[test]
+    fn clouds_dirs() {
+        let (elsewhere, here) = match cfg!(windows) {
+            true => (0x0040_0010, [0x10, 0x411, 0x430, 0x431]),
+            false => (0x4000_0020, [0, 0x20, 0x8020, 0x8000]),
+        };
+        assert!(is_elsewhere(elsewhere));
+        assert!(!here.into_iter().any(is_elsewhere));
+        let dir = fs::metadata(env!("CARGO_MANIFEST_DIR")).unwrap();
+        assert!(!entries_elsewhere(&dir));
     }
 }
