@@ -370,7 +370,13 @@ fn test_find_regex() {
             "(?!(.*/)?(qt|target)(/|$))(?!(.*/)?x/).*bob,*/?",
         ),
         ("-qt", "(?!(.*/)?qt(/|$)).*"),
-        ("a,b 'c", r".*a\,b.*\'c,*/?"),
+        (
+            "a,b 'c",
+            match cfg!(windows) {
+                true => r".*a\,b.*\x27c,*/?",
+                false => r".*a\,b.*\'c,*/?",
+            },
+        ),
         ("", "(?!)"),
         // each word ignores case by itself
         (
@@ -382,6 +388,32 @@ fn test_find_regex() {
     }
     assert_eq!(Pattern::Regex("a".into()).to_regex(&[]), None);
     assert_eq!(Pattern::Glob("a".into()).to_regex(&[]), None);
+}
+
+/// The regex of words with a pair of quotes in them, written in a location, where a pair quotes
+/// what is in it, finds the same
+#[test]
+fn test_find_regex_quotes() {
+    let (_tmp, root) = dir_with(&["it's", "say 'a' b", "say a b", "x'a'y.txt", "xay.txt"]);
+    for (words, expected) in [
+        ("'a'", vec!["say 'a' b", "x'a'y.txt"]),
+        ("'a' 'b", vec![]),
+        ("it's", vec!["it's"]),
+        ("say -\"say 'a' b\"", vec!["say a b"]),
+    ] {
+        let mut koil = Koil::default();
+        koil.find(&root, words).unwrap();
+        let mut names = names_of(koil.listing());
+        names.sort();
+        assert_eq!(names, expected, "{words}");
+        let regex = Settings {
+            regex: true,
+            ..Settings::default()
+        };
+        let location = format!("{}/{}", with_slashes(&root).display(), regex_of(words));
+        koil.open_with(&location, regex).unwrap();
+        assert_eq!(names_of(koil.listing()), expected, "{location}");
+    }
 }
 
 /// The regex of words, written in a location, matches the same

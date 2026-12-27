@@ -67,10 +67,15 @@ impl Word {
 }
 
 /// `text` as a regex that matches it, as it can be written in a location, where a quote would
-/// quote what comes after it
+/// quote what comes after it, unless it is escaped, which it can not be on Windows (`\` is a
+/// separator there), so there it is written by its number
 fn escape_regex(text: &str) -> String {
-    let quotes = |text: String| text.replace('\'', "\\'").replace('"', "\\\"");
-    quotes(escape_special(text, true))
+    let (single, double) = match cfg!(windows) {
+        true => (r"\x27", r"\x22"),
+        false => (r"\'", r#"\""#),
+    };
+    let text = escape_special(text, true);
+    text.replace('\'', single).replace('"', double)
 }
 
 /// The names in `names` (see [`Settings::find_skip`](crate::Settings::find_skip)) as words to
