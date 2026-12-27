@@ -1,6 +1,6 @@
-//! The number that Windows keeps with each file, its own as an inode is on Unix, which a directory
-//! walk's metadata does not have (only on Windows). Reading a dir gives those of all that is in it
-//! at once, some 1 us each, where opening each file for it takes 30
+//! What Windows keeps with each file that a directory walk's metadata does not have (only on
+//! Windows): its number, its own as an inode is on Unix, and the space it takes. Reading a dir gives
+//! those of all that is in it at once, some 1 us each, where opening each file for it takes 30
 
 use crate::apply::open_itself;
 use std::collections::HashMap;
@@ -37,13 +37,37 @@ pub(crate) fn number_at(path: &Path) -> Option<u64> {
 /// file keeps none (see [`keeps_numbers`])
 pub(crate) fn numbers_in(dir: &Path) -> HashMap<OsString, u64> {
     let mut numbers = HashMap::new();
-    let file = OpenOptions::new()
+    if let Some(file) = open_dir(dir).filter(keeps_numbers) {
+        each_in(&file, |name, entry| {
+            numbers.insert(name, entry.FileId as u64);
+        });
+    }
+    numbers
+}
+
+/// The space the file at `path` takes on disk, as the dir it is in has it, `None` if that can not
+/// be read: for one that can not be opened, like `pagefile.sys`
+pub(crate) fn allocated_at(path: &Path) -> Option<u64> {
+    let (dir, file_name) = (open_dir(path.parent()?)?, path.file_name()?);
+    let mut allocated = None;
+    each_in(&dir, |name, entry| {
+        if name == file_name {
+            allocated = u64::try_from(entry.AllocationSize).ok();
+        }
+    });
+    allocated
+}
+
+fn open_dir(dir: &Path) -> Option<File> {
+    OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(crate::disk::real(dir));
-    let Some(file) = file.ok().filter(keeps_numbers) else {
-        return numbers;
-    };
+        .open(crate::disk::real(dir))
+        .ok()
+}
+
+/// Calls `each` with the name of each file and dir in the dir `file`, and what Windows says of it
+fn each_in(file: &File, mut each: impl FnMut(OsString, &FILE_ID_BOTH_DIR_INFO)) {
     // of `u64`s, as what Windows writes there starts at a multiple of 8
     let mut buffer = vec![0u64; 8 * 1024];
     let size = size_of_val(buffer.as_slice()) as u32;
@@ -56,22 +80,21 @@ pub(crate) fn numbers_in(dir: &Path) -> HashMap<OsString, u64> {
     {
         let mut at = 0;
         loop {
-            // SAFETY: an entry is at `at`, as Windows wrote it there, with all of its name
-            let (name, number, next) = unsafe {
+            // SAFETY: an entry is at `at`, as Windows wrote it there, with all of its name, and
+            // the buffer, which is longer than one, has room for all of it
+            let (name, entry) = unsafe {
                 let entry = buffer.as_ptr().byte_add(at).cast::<FILE_ID_BOTH_DIR_INFO>();
                 let len = (*entry).FileNameLength as usize / 2;
                 let name = slice::from_raw_parts((&raw const (*entry).FileName).cast(), len);
-                let next = (*entry).NextEntryOffset as usize;
-                (OsString::from_wide(name), (*entry).FileId as u64, next)
+                (OsString::from_wide(name), entry.read())
             };
-            numbers.insert(name, number);
-            if next == 0 {
+            each(name, &entry);
+            if entry.NextEntryOffset == 0 {
                 break;
             }
-            at += next;
+            at += entry.NextEntryOffset as usize;
         }
     }
-    numbers
 }
 
 /// Whether what `file` is on keeps a number with each file, which stays its own when it is renamed

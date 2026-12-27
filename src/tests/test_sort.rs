@@ -269,6 +269,39 @@ fn test_disk_size() {
     assert!((100_000..200_000).contains(&size), "{size}");
 }
 
+/// A file that can not be opened, not even to ask what it takes, like `C:\\pagefile.sys`: here one
+/// that is deleted once what has it open lets go of it
+#[cfg(windows)]
+#[test]
+fn test_disk_size_not_opened() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let (_tmp, root) = setup();
+    let path = root.join("written");
+    fs::write(&path, vec![1; 100_000]).unwrap();
+    let meta = path.symlink_metadata().unwrap();
+    let opened = disk_size(&path, &meta).unwrap();
+    let file = fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .open(&path)
+        .unwrap();
+    let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: the handle is open while `file` is, and `delete` is as big as the size given
+    let set = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const delete).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    assert!(set != 0 && fs::File::open(&path).is_err());
+    assert_eq!(disk_size(&path, &meta), Some(opened));
+}
+
 #[test]
 fn test_sort_by_items() {
     let (_tmp, root) = setup();

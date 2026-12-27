@@ -226,7 +226,8 @@ impl Metadata {
 /// a whole block for a small one (or nothing, where the filesystem keeps it with its name)
 /// `None` if it can not be read
 /// On Windows the file is opened for it (`meta` from a directory walk does not have it), which
-/// is much slower than reading its size
+/// is much slower than reading its size, or if it can not be, as Windows' own `pagefile.sys`, the
+/// dir it is in is read
 #[cfg(unix)]
 pub fn disk_size(_path: &Path, meta: &fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -236,8 +237,10 @@ pub fn disk_size(_path: &Path, meta: &fs::Metadata) -> Option<u64> {
 
 #[cfg(windows)]
 pub fn disk_size(path: &Path, _meta: &fs::Metadata) -> Option<u64> {
-    let info = crate::apply::standard_info(path).ok()?;
-    u64::try_from(info.AllocationSize).ok()
+    match crate::apply::standard_info(path) {
+        Ok(info) => u64::try_from(info.AllocationSize).ok(),
+        Err(_) => crate::numbers::allocated_at(path),
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
