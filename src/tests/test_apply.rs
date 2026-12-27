@@ -2117,7 +2117,7 @@ fn test_move_across_keeps_what_windows_does() {
         assert!(done.status.success(), "{done:?}");
         let said = String::from_utf8_lossy(&done.stdout).into_owned();
         // the path is before the first of them
-        said.split_once(path.rsplit('/').next().unwrap())
+        said.split_once(&*root.join(path).to_string_lossy())
             .unwrap()
             .1
             .trim_start()
