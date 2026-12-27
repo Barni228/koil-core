@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Where the drives are, on Windows: `/`, a root without a drive, so above every drive's root
 /// (`C:/..` is it), and a drive is a name in it (`/C:` is `C:/`)
@@ -100,6 +103,62 @@ pub(crate) fn drives() -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Whether the drive at `root` (`C:\`) is a dir on another computer, which Windows tells without
+/// asking that one
+pub(crate) fn is_network_drive(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const DRIVE_REMOTE: u32 = 4;
+        let root: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `root` ends with a 0
+        let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+        kind == DRIVE_REMOTE
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+/// How long the network drives have to say what is at their roots: one whose computer is there
+/// takes some ms, and one whose computer is not (Windows keeps the drive) seconds, or never
+/// answers if it hangs, which kept all the drives from being listed
+const ANSWERS_WITHIN: Duration = Duration::from_millis(300);
+
+/// Each of `roots` with what `read` gives for it: those that are `network` drives are read at
+/// once, on threads of their own, and have none if they take longer than [`ANSWERS_WITHIN`]
+fn read_each<T: Send + 'static>(
+    roots: Vec<PathBuf>,
+    network: impl Fn(&Path) -> bool,
+    read: impl Fn(&Path) -> Option<T> + Send + Sync + 'static,
+) -> Vec<(PathBuf, Option<T>)> {
+    let read = Arc::new(read);
+    let asked: Vec<_> = (roots.into_iter())
+        .map(|root| {
+            let answer = network(&root).then(|| {
+                let (send, answer) = mpsc::channel();
+                let (read, root) = (Arc::clone(&read), root.clone());
+                thread::spawn(move || send.send(read(&root)));
+                answer
+            });
+            (root, answer)
+        })
+        .collect();
+    let until = Instant::now() + ANSWERS_WITHIN;
+    (asked.into_iter())
+        .map(|(root, answer)| {
+            let left = until.saturating_duration_since(Instant::now());
+            let seen = match answer {
+                Some(answer) => answer.recv_timeout(left).ok().flatten(),
+                None => read(&root),
+            };
+            (root, seen)
+        })
+        .collect()
+}
+
 /// The names of the drives (see [`drive_name`]), as [`Koil::complete`] gives dirs
 pub(crate) fn drive_names() -> impl Iterator<Item = String> {
     (drives().into_iter()).filter_map(|root| Some(drive_name(&root)?.to_str()?.to_string()))
@@ -124,17 +183,19 @@ impl Koil {
     }
 
     /// The paths the listing of the drives shows, as [`Koil::walk`] gives them: the root of
-    /// each drive, and what is there only if the listing is sorted by it, as reading a
-    /// network drive that can not be reached can take long
+    /// each drive, and what is there only if the listing is sorted by it, and not of a network
+    /// drive that does not say soon (see [`read_each`])
     pub(crate) fn read_drives(&self) -> Walked {
-        let reads = self.sort().by.reads_metadata();
-        (drives().into_iter())
-            .map(|root| {
-                let meta = reads.then(|| fs::metadata(&root).ok()).flatten();
-                let seen = meta.map(|meta| Seen::new(&root, &meta, self.sort().by, &self.settings));
-                (root, seen)
-            })
-            .collect()
+        let by = self.sort().by;
+        if !by.reads_metadata() {
+            return drives().into_iter().map(|root| (root, None)).collect();
+        }
+        let settings = self.settings.clone();
+        let read = move |root: &Path| {
+            let meta = fs::metadata(root).ok()?;
+            Some(Seen::new(root, &meta, by, &settings))
+        };
+        read_each(drives(), is_network_drive, read)
     }
 
     /// `path`, relative to the open dir, as an absolute path, which [`resolve`] reads: a
@@ -242,5 +303,30 @@ impl Koil {
             edits,
             ..Synced::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A network drive that does not answer keeps the others from being listed only for a
+    /// moment, and those that answer say what they have
+    #[test]
+    fn a_drive_that_hangs() {
+        let (_let_go, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let read = move |root: &Path| {
+            if root == Path::new("hangs") {
+                let _ = held.lock().unwrap().recv();
+            }
+            Some(root.to_path_buf())
+        };
+        let roots = ["here", "hangs", "answers"].map(PathBuf::from).to_vec();
+        let start = Instant::now();
+        let seen = read_each(roots.clone(), |root| root != Path::new("here"), read);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let expected = [Some(roots[0].clone()), None, Some(roots[2].clone())];
+        assert_eq!(seen, roots.into_iter().zip(expected).collect::<Vec<_>>());
     }
 }

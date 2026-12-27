@@ -1,6 +1,7 @@
 //! The order of the listing (see [`Sort`]), and what is on disk that it can be sorted by
 
 use crate::disk::real;
+use crate::drives::is_network_drive;
 use crate::find::{Find, Rank};
 use crate::{Entry, Id, Koil, Pattern, Settings, is_hidden};
 use serde::{Deserialize, Serialize};
@@ -297,12 +298,15 @@ impl Koil {
 
     /// What is on disk at the path of `id` (of a link itself, for a link): as koil read it
     /// when it last read the open dir (see [`Koil::sync`]), if the listing has it, else as it
-    /// is now, `None` if the ID is not known or nothing can be read there
+    /// is now, `None` if the ID is not known or nothing can be read there, or in the drives, if
+    /// a network drive did not say it soon
     /// A frontend can show what the listing is sorted by with it, like a file's size
     pub fn metadata(&self, id: Id) -> Option<Metadata> {
         let index = self.index_of(id)?;
         match self.seen.get(&index) {
             Some(seen) if self.current_listing.contains(&index) => Some(seen.meta),
+            // it did not say in time (see `Koil::read_drives`), and could keep who asks waiting
+            _ if self.shows_drives() && is_network_drive(&self.ids[index]) => None,
             _ => Metadata::read(&self.ids[index], self.sort().by, &self.settings),
         }
     }
