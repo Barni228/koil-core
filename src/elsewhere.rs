@@ -119,7 +119,9 @@ impl Koil {
     /// have no entry anymore, nor anything in them, in `written` (paths): user deleted them. A
     /// dir that is only there for what goes in it came back at each update otherwise, as
     /// deleting its entry changed nothing. What moves in it stays where it is, as deleting it
-    /// with the dir would lose more than the entry says
+    /// with the dir would lose more than the entry says, but where something else is put there in
+    /// another listing, which takes its place (see [`Diff::stay`]): applying both would fail
+    /// halfway
     /// Gives the indexes of those that stay now, which have no entry either
     pub(crate) fn take_back(
         &mut self,
@@ -149,7 +151,7 @@ impl Koil {
         }
         let in_gone = |path: &PathBuf| gone.iter().any(|dir| path.starts_with(dir));
         self.diff.without_id.retain(|path, _| !in_gone(path));
-        // copied to another dir as well, which is not moved there then
+        // not moved there then, though it can be copied to another dir as well
         let mut not_moved = Vec::new();
         for (&index, (_, afters)) in &self.diff.with_id {
             let mut to = self.diff.moving(index).peekable();
@@ -161,10 +163,15 @@ impl Koil {
             let count = afters.len();
             afters.retain(|path| !in_gone(path));
             let taken = afters.len() < count && (afters.is_empty() || *afters == [before.clone()]);
-            if taken {
+            // what is put at the path of one in this listing is in it too, and checked there
+            if taken && self.current_listing.contains(&index) {
                 stay.insert(index);
+                return false;
             }
-            !taken
+            if taken {
+                not_moved.push(index);
+            }
+            true
         });
         self.diff.stay(&not_moved);
         self.diff.tidy();

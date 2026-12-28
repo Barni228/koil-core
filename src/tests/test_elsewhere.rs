@@ -257,6 +257,56 @@ fn test_untouched() {
     }
 }
 
+/// What was moved in a new dir whose entry is deleted then stays where it is, but where something
+/// else was put there since (or in a dir made there): that takes its place until it is gone, as
+/// applying would fail halfway with both
+#[test]
+fn test_taken_back_where_something_else_is() {
+    for put in ["c", "c/in"] {
+        let (temp, mut koil) = setup();
+        fs::write(temp.path().join("d/c"), "c").unwrap();
+        koil.open("d").unwrap();
+        let c = id(&koil, "c");
+        koil.update(&[]).unwrap();
+        koil.open("..").unwrap();
+        let first = koil.listing();
+        let mut moved = first.clone();
+        moved.push(with_id(c, "new/c"));
+        koil.update(&moved).unwrap();
+        // read again without the new dir, it is where it was
+        let mut free = koil.clone();
+        free.update(&first).unwrap();
+        assert!(!free.has_changes());
+
+        let a = id(&koil, "a");
+        koil.open("d").unwrap();
+        koil.update(&[with_id(a, put)]).unwrap();
+        koil.open("..").unwrap();
+        assert_eq!(first.len() + 1, koil.listing().len());
+        koil.update(&first).unwrap();
+        let changes = pending(&koil);
+        assert!(changes.contains(&"delete d/c".to_string()), "{changes:?}");
+        assert!(
+            changes.contains(&format!("copy a -> d/{put}")),
+            "{changes:?}"
+        );
+        let mut applied = koil.clone();
+        applied.apply().unwrap();
+        assert_eq!(
+            "a",
+            fs::read_to_string(temp.path().join("d").join(put)).unwrap()
+        );
+        applied.undo().unwrap();
+        assert_eq!("c", fs::read_to_string(temp.path().join("d/c")).unwrap());
+
+        // it is there again once that is not
+        koil.open("d").unwrap();
+        koil.update(&[]).unwrap();
+        assert_eq!(Vec::<String>::new(), pending(&koil), "{put}");
+        assert_eq!(vec![keep(&koil, "c")], koil.listing());
+    }
+}
+
 /// A listing of the dir `d`, which is deleted, with what was changed in it before: `a` renamed
 /// to `z`, and a new file `new`
 fn setup_deleted() -> (TempDir, Koil, Vec<Entry>) {
