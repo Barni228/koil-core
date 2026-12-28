@@ -73,6 +73,19 @@ pub enum KoilError {
         source: io::Error,
     },
 
+    /// [`Progress::stop`](crate::Progress::stop) stopped an apply, or a
+    /// [`Koil::create_now`](crate::Koil::create_now), before all of it was done
+    ApplyStopped {
+        /// The actions that ran before it, which can be undone, each change once (the first step
+        /// of one that takes two, through a temp path)
+        done: Vec<Action>,
+        /// How many changes there were
+        total: usize,
+        /// The dir it was deleting for good, if a part of that is gone, which can not be undone;
+        /// deleting it is still pending
+        partly: Option<PathBuf>,
+    },
+
     /// [`Koil::undo`](crate::Koil::undo) or [`Koil::undo_only`](crate::Koil::undo_only) can
     /// not run a step, so nothing was undone
     UndoBlocked {
@@ -87,6 +100,14 @@ pub enum KoilError {
         total: usize,
         #[source]
         source: io::Error,
+    },
+
+    /// [`KoilError::ApplyStopped`], of an undo
+    UndoStopped {
+        /// How many steps ran before it, the rest can be undone again
+        done: usize,
+        total: usize,
+        partly: Option<PathBuf>,
     },
 
     PendingChanges,
@@ -128,6 +149,16 @@ impl KoilError {
                 "Failed to {}, {done} of {total} changes were applied",
                 action.message(show)
             ),
+            KoilError::ApplyStopped {
+                done,
+                total,
+                partly,
+            } => stopped_message(done.len(), *total, partly.as_deref().map(show), "applied"),
+            KoilError::UndoStopped {
+                done,
+                total,
+                partly,
+            } => stopped_message(*done, *total, partly.as_deref().map(show), "undone"),
             KoilError::UndoBlocked { step, blocked } => {
                 format!("Can't {}, {}", step.message(&show), blocked.message(&show))
             }
@@ -151,6 +182,18 @@ impl KoilError {
             ),
             KoilError::NoTrash(p) => format!("`{}` can't go to the trash", show(p)),
         }
+    }
+}
+
+/// What a stopped apply or undo says, where `partly` is what it deleted only a part of
+fn stopped_message(done: usize, total: usize, partly: Option<String>, made: &str) -> String {
+    let done = match done {
+        0 => format!("nothing was {made}"),
+        done => format!("{done} of {total} changes were {made}"),
+    };
+    match partly {
+        Some(dir) => format!("Stopped, {done}, but a part of `{dir}` was deleted for good"),
+        None => format!("Stopped, {done}"),
     }
 }
 

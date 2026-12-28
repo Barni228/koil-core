@@ -271,6 +271,7 @@ impl Koil {
             dirs_seen: Vec::new(),
             stop: Some(stop),
             record: None,
+            progress: None,
             library: self.library.clone(),
         }
     }

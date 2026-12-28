@@ -72,7 +72,6 @@ pub(crate) fn no_trash(path: &Path) -> io::Error {
 }
 
 /// The closest of `path` and the dirs it is in that is there, which tells where it would be
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn closest_there(path: &Path) -> &Path {
     (path.ancestors())
         .find(|p| !p.as_os_str().is_empty() && on_disk(p))
@@ -535,7 +534,7 @@ mod platform {
 #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
 pub(crate) mod home {
     use crate::apply::{inside, into_itself, rename};
-    use crate::{on_disk, shown};
+    use crate::{Progress, on_disk, shown};
     use std::fmt::Write as _;
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
@@ -592,7 +591,9 @@ pub(crate) mod home {
             };
             // before it moves, so nothing is in the trash without saying where it came from;
             // `rename` copies it, if it is on another file system, and never overwrites
-            match (file.write_all(info.as_bytes())).and_then(|()| rename(&path, &id)) {
+            match (file.write_all(info.as_bytes()))
+                .and_then(|()| rename(&path, &id, &Progress::default()))
+            {
                 Ok(()) => return Ok((id, date)),
                 Err(err) => {
                     let _ = fs::remove_file(&info_file);
@@ -612,7 +613,7 @@ pub(crate) mod home {
         if let Some(parent) = original.parent() {
             fs::create_dir_all(parent)?;
         }
-        rename(id, original)?;
+        rename(id, original, &Progress::default())?;
         // it is back, and an info file left behind would only keep its name taken
         let _ = fs::remove_file(info_file(id));
         Ok(())

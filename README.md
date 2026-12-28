@@ -124,6 +124,11 @@ temporary name.
   and which can not be undone now, as what they change on disk changed since. `unapply`
   undoes the last apply as if it never ran, with what was pending before it (`pending`)
   pending again, while other changes are pending.
+- **Progress.** `with_progress` has an apply, a `create_now` or an undo say how far it is
+  (which change it is at, and how many bytes it copied, of how many), and stop once another
+  thread calls `Progress::stop`. Each change is then made whole or not at all: what it was
+  copying is removed again, what was done can be undone, and the rest stays pending
+  (`KoilError::ApplyStopped`, `UndoStopped`). Only a dir deleted for good stops halfway.
 - **No trash.** A network share has no trash on macOS and Windows, nor does a removable
   drive on Windows, or one whose recycle bin is turned off, and a bin does not take what is
   too large for it, or has too long a path (`trash::has_trash`). None of it is deleted for

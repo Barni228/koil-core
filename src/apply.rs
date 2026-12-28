@@ -1,4 +1,5 @@
 use crate::disk::{self, real};
+use crate::progress::{FileCopy, Progress, Volumes};
 use crate::spelling::Spelling;
 use crate::trash::{self, Contents, Trashed};
 use crate::{Action, on_disk, rebase, shown};
@@ -26,6 +27,12 @@ impl Action {
     /// Never overwrites an existing path, the planner makes sure it was removed first
     /// Returns the step that reverts it, or `None` if it changed nothing
     pub fn run(&self) -> io::Result<Option<Undo>> {
+        self.run_telling(&Progress::default())
+    }
+
+    /// [`Action::run`], telling `progress` what it copies, until that stops it, and then nothing
+    /// was changed
+    pub(crate) fn run_telling(&self, progress: &Progress) -> io::Result<Option<Undo>> {
         let undo = match self {
             Action::CreateFile(n) => {
                 fs::File::create_new(real(n))?;
@@ -45,7 +52,7 @@ impl Action {
                 if inside(s, d) {
                     return Err(into_itself(s, d));
                 }
-                rename(s, d)?;
+                rename(s, d, progress)?;
                 Undo::Rename(d.clone(), s.clone())
             }
             Action::Copy(s, d) => {
@@ -53,7 +60,7 @@ impl Action {
                 if inside(s, d) {
                     return Err(into_itself(s, d));
                 }
-                copy_whole(s, d, false)?;
+                copy_whole(s, d, false, progress)?;
                 Undo::Trash(d.clone())
             }
         };
@@ -122,12 +129,19 @@ pub enum Undo {
 impl Undo {
     /// Run this step on the filesystem, never overwrites an existing path
     pub fn run(&self) -> io::Result<()> {
+        self.run_telling(&Progress::default())
+    }
+
+    /// [`Undo::run`], as [`Action::run_telling`] runs an action
+    pub(crate) fn run_telling(&self, progress: &Progress) -> io::Result<()> {
         match self {
             Undo::Trash(n) => {
                 trash::trash(n)?;
             }
             Undo::Restore(t) => trash::restore(t)?,
-            Undo::Rename(s, d) => Action::Rename(s.clone(), d.clone()).run().map(|_| ())?,
+            Undo::Rename(s, d) => {
+                Action::Rename(s.clone(), d.clone()).run_telling(progress)?;
+            }
             Undo::Lost(n) => {
                 let blocked = Blocked::DeletedForGood(n.clone());
                 return Err(io::Error::other(blocked.to_string()));
@@ -186,6 +200,16 @@ impl Undo {
             Undo::Trash(p) | Undo::Lost(p) => vec![p],
             Undo::Restore(t) => vec![&t.original],
             Undo::Rename(s, d) => vec![s, d],
+        }
+    }
+
+    /// The path this step takes something away from, and the one it puts something at, if any
+    pub(crate) fn moves(&self) -> (Option<&Path>, Option<&Path>) {
+        match self {
+            Undo::Trash(p) => (Some(p), None),
+            Undo::Restore(t) => (None, Some(&t.original)),
+            Undo::Rename(s, d) => (Some(s), Some(d)),
+            Undo::Lost(_) => (None, None),
         }
     }
 
@@ -272,8 +296,14 @@ impl<'a> ForGood<'a> {
 /// Delete what is at `path` for good, where there is no trash (see [`trash::has_trash`]) and
 /// user said so: a dir with everything in it, a link itself
 /// On Windows by its path as it is written: `x.` there, not `x`, which Windows reads it as
-pub(crate) fn delete_for_good(path: &Path) -> io::Result<()> {
-    remove(&real(path), &mut false)
+/// Tells `progress` each file and dir it deletes, until that stops it, which leaves the rest of
+/// a dir: `removed` is then whether anything of it is gone
+pub(crate) fn delete_for_good(
+    path: &Path,
+    progress: &Progress,
+    removed: &mut bool,
+) -> io::Result<()> {
+    remove(&real(path), removed, Some(progress))
 }
 
 /// Why an [`Undo`] step can not run now (see [`Undoable::blocked`](crate::Undoable::blocked))
@@ -566,7 +596,7 @@ pub(crate) fn is_in_use(path: &Path) -> io::Error {
 /// drive), where nothing can be renamed to, it is copied and then removed ([`move_across`])
 /// Retried while Windows refuses it (see [`retry`]), and `dst` is checked before each try, as it
 /// may have come while it waited
-pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn rename(src: &Path, dst: &Path, progress: &Progress) -> io::Result<()> {
     #[cfg(target_os = "emscripten")]
     if let Some(home) = std::env::home_dir() {
         leave_home(src, &home)?;
@@ -583,7 +613,7 @@ pub(crate) fn rename(src: &Path, dst: &Path) -> io::Result<()> {
         in_use,
     );
     match renamed {
-        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => move_across(src, dst),
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => move_across(src, dst, progress),
         Err(err) if in_use(&err) => Err(is_in_use(src)),
         result => result,
     }
@@ -668,10 +698,10 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 /// good, as `mv` does to another filesystem
 /// If it can not be copied, what was copied is removed, and `src` stays as it was; so it does
 /// if nothing of it can be removed (it is on a disk that can only be read, or on Windows,
-/// something in it is open)
-pub(crate) fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
+/// something in it is open), or if `progress` stops the copy: once that is made, it is moved
+pub(crate) fn move_across(src: &Path, dst: &Path, progress: &Progress) -> io::Result<()> {
     let (src, dst) = (&*real(src), &*real(dst));
-    copy_whole(src, dst, true)?;
+    copy_whole(src, dst, true, progress)?;
     let mut removed = false;
     let Err(err) = remove_source(src, &mut removed) else {
         return Ok(());
@@ -711,18 +741,21 @@ fn remove_source(src: &Path, removed: &mut bool) -> io::Result<()> {
             false => err,
         })?;
         // something in it that can not be removed, or was opened since
-        return remove(&away, removed).inspect_err(|_| {
+        return remove(&away, removed, None).inspect_err(|_| {
             let _ = rename_to_free(&away, src);
         });
     }
-    remove(src, removed)
+    remove(src, removed, None)
 }
 
 /// Remove what is at `path` for good: a dir with everything in it, and a link itself
-/// Sets `removed` once anything is gone
+/// Sets `removed` once anything is gone, and tells `progress`, if there is one, which can stop it
 /// Each file and dir is retried while Windows refuses it (see [`retry`]), and what is read-only
 /// is not while it is removed, as Windows does not remove such a dir (nor a file, but on NTFS)
-fn remove(path: &Path, removed: &mut bool) -> io::Result<()> {
+fn remove(path: &Path, removed: &mut bool, progress: Option<&Progress>) -> io::Result<()> {
+    if let Some(progress) = progress {
+        progress.check()?;
+    }
     let meta = path.symlink_metadata()?;
     #[cfg(windows)]
     {
@@ -736,22 +769,27 @@ fn remove(path: &Path, removed: &mut bool) -> io::Result<()> {
             // SAFETY: `name` ends with a 0; of a link, it sets those of the link itself
             let set = |attributes| unsafe { SetFileAttributesW(name.as_ptr(), attributes) };
             set(attributes & !FILE_ATTRIBUTE_READONLY);
-            return remove_writable(path, &meta, removed).inspect_err(|_| {
+            return remove_writable(path, &meta, removed, progress).inspect_err(|_| {
                 set(attributes);
             });
         }
     }
-    remove_writable(path, &meta, removed)
+    remove_writable(path, &meta, removed, progress)
 }
 
 /// [`remove`] what is at `path`, with `meta`, and not read-only on Windows
-fn remove_writable(path: &Path, meta: &fs::Metadata, removed: &mut bool) -> io::Result<()> {
+fn remove_writable(
+    path: &Path,
+    meta: &fs::Metadata,
+    removed: &mut bool,
+    progress: Option<&Progress>,
+) -> io::Result<()> {
     let file_type = meta.file_type();
     if file_type.is_dir() {
         for item in fs::read_dir(path)? {
             // gone already: on a share, macOS removes the `._` file of a file's extended
             // attributes with it (see `apple_double`)
-            match remove(&item?.path(), removed) {
+            match remove(&item?.path(), removed, progress) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 removed => removed?,
             }
@@ -771,19 +809,23 @@ fn remove_writable(path: &Path, meta: &fs::Metadata, removed: &mut bool) -> io::
         retry(remove_file, in_use)?;
     }
     *removed = true;
+    if let Some(progress) = progress {
+        progress.add_deleted();
+    }
     Ok(())
 }
 
 /// [`copy`] `src` to `dst`, which must be free, or nothing: if it fails, what was copied before
 /// that is removed, so a part of a dir is not taken for a copy of it, and the same copy can be
-/// made again once what stopped it is gone (a full disk, a file that can not be read)
-fn copy_whole(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
+/// made again once what stopped it is gone (a full disk, a file that can not be read), or the
+/// user, by `progress`
+fn copy_whole(src: &Path, dst: &Path, moved: bool, progress: &Progress) -> io::Result<()> {
     let (src, dst) = (&*real(src), &*real(dst));
     // before anything is copied, so what is removed below is only what was copied
     if on_disk(dst) {
         return Err(already_exists(dst));
     }
-    copy(src, dst, moved).inspect_err(|err| {
+    copy(src, dst, moved, progress).inspect_err(|err| {
         // something that came there meanwhile, which is not koil's to remove
         if err.kind() != io::ErrorKind::AlreadyExists {
             let _ = remove_copy(dst);
@@ -796,7 +838,7 @@ fn copy_whole(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
 fn remove_copy(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     unlock(path);
-    remove(path, &mut false)
+    remove(path, &mut false, None)
 }
 
 /// Let what is at `path`, and in it, be removed (see [`remove_copy`]), as far as it can
@@ -838,7 +880,9 @@ fn set_flags(path: &Path, meta: &fs::Metadata, keep: u32, add: u32) {
 /// also when each was modified and accessed (see [`keep_metadata`]), as far as the filesystem it
 /// goes to can keep it
 /// Nothing is replaced, also not what comes where something is copied to while it is copied
-fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
+/// Tells `progress` what it copies, and fails once that stops it, also halfway through a file
+fn copy(src: &Path, dst: &Path, moved: bool, progress: &Progress) -> io::Result<()> {
+    progress.check()?;
     if on_disk(dst) {
         return Err(already_exists(dst));
     }
@@ -853,10 +897,13 @@ fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
             if apple_double(&item.path()) {
                 continue;
             }
-            copy(&item.path(), &dst.join(item.file_name()), moved)?;
+            copy(&item.path(), &dst.join(item.file_name()), moved, progress)?;
         }
     } else if file_type.is_file() {
-        copy_file(src, dst)?;
+        let mut told = FileCopy::new(progress);
+        copy_file(src, dst, &mut told)?;
+        // what it did not tell: a clone is made at once
+        told.reached(meta.len());
     } else {
         // a named pipe, a socket or a device: reading a pipe would wait forever
         return Err(io::Error::new(
@@ -870,8 +917,10 @@ fn copy(src: &Path, dst: &Path, moved: bool) -> io::Result<()> {
 
 /// Copy the file `src` to `dst`, with its permissions, and on macOS all that is kept with it,
 /// where on APFS it takes no room (a clone)
+/// Tells `told` how much is copied as it goes, and stops once that says so, with a part of it
+/// at `dst`, or nothing
 /// Fails if something is at `dst`, which `fs::copy` would replace
-fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_file(src: &Path, dst: &Path, told: &mut FileCopy) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use libc::{COPYFILE_DATA, COPYFILE_EXCL, COPYFILE_METADATA};
@@ -886,15 +935,100 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
         match err.raw_os_error() {
             // another disk, or one that can not clone
             Some(libc::ENOTSUP | libc::EXDEV) => {
-                copyfile(src, dst, COPYFILE_METADATA | COPYFILE_DATA | COPYFILE_EXCL)
+                let flags = COPYFILE_METADATA | COPYFILE_DATA | COPYFILE_EXCL;
+                copyfile_telling(src, dst, flags, told)
             }
             _ => Err(err),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
         fs::File::create_new(dst)?;
-        fs::copy(src, dst).map(|_| ())
+        copy_file_ex(src, dst, told)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        use std::io::Read;
+        // how much is copied between two looks at `told`, which the system may copy itself
+        const PART: u64 = 16 * 1024 * 1024;
+        let mut from = fs::File::open(src)?;
+        let mut to = fs::File::create_new(dst)?;
+        // before anything is in it, which others may not read
+        to.set_permissions(from.metadata()?.permissions())?;
+        let mut copied = 0;
+        loop {
+            match io::copy(&mut from.by_ref().take(PART), &mut to)? {
+                0 => return Ok(()),
+                part => copied += part,
+            }
+            if !told.reached(copied) {
+                return Err(crate::progress::stopped());
+            }
+        }
+    }
+}
+
+/// What `fs::copy` does on Windows, to `dst`, which is there, telling `told` how much is copied
+#[cfg(windows)]
+fn copy_file_ex(src: &Path, dst: &Path, told: &mut FileCopy) -> io::Result<()> {
+    use crate::recycle::{as_written, wide};
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+    };
+
+    struct Told<'a, 'b> {
+        file: &'a mut FileCopy<'b>,
+        stopped: bool,
+    }
+    unsafe extern "system" fn tell(
+        _size: i64,
+        _copied: i64,
+        _stream_size: i64,
+        stream_copied: i64,
+        stream: u32,
+        _reason: u32,
+        _from: HANDLE,
+        _to: HANDLE,
+        told: *const c_void,
+    ) -> u32 {
+        // SAFETY: it is what `CopyFileExW` was given, which only this uses while it runs
+        let told = unsafe { &mut *told.cast_mut().cast::<Told>() };
+        // the first is the file's text, whose size is the file's
+        let copied = match stream {
+            1 => stream_copied.max(0) as u64,
+            _ => 0,
+        };
+        match told.file.reached(copied) {
+            true => PROGRESS_CONTINUE,
+            false => {
+                told.stopped = true;
+                PROGRESS_CANCEL
+            }
+        }
+    }
+
+    let path = |path: &Path| wide(as_written(path).as_os_str());
+    let mut told = Told {
+        file: told,
+        stopped: false,
+    };
+    // SAFETY: both paths end with a 0, and `told` is there until it is done
+    let copied = unsafe {
+        CopyFileExW(
+            path(src).as_ptr(),
+            path(dst).as_ptr(),
+            Some(tell),
+            (&raw mut told).cast_const().cast(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match copied {
+        0 if told.stopped => Err(crate::progress::stopped()),
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 
@@ -909,12 +1043,115 @@ fn copyfile(src: &Path, dst: &Path, flags: libc::copyfile_flags_t) -> io::Result
     }
 }
 
+/// [`copyfile`] with a file's data, telling `told` how much is copied, and stopping once that says
+/// so
+#[cfg(target_os = "macos")]
+fn copyfile_telling(
+    src: &Path,
+    dst: &Path,
+    flags: libc::copyfile_flags_t,
+    told: &mut FileCopy,
+) -> io::Result<()> {
+    use libc::{c_char, c_int, c_void, copyfile_state_t};
+
+    struct Told<'a, 'b> {
+        file: &'a mut FileCopy<'b>,
+        stopped: bool,
+        /// Why it failed, which `errno` does not always say after it
+        failed: Option<io::Error>,
+    }
+    /// Without one, `copyfile` fails on any error, but for those it passes over, and with one it
+    /// is this that says so: going on after one of the data's would try to write it again
+    extern "C" fn tell(
+        what: c_int,
+        stage: c_int,
+        state: copyfile_state_t,
+        _src: *const c_char,
+        _dst: *const c_char,
+        told: *mut c_void,
+    ) -> c_int {
+        // before anything else sets it
+        let error = io::Error::last_os_error();
+        // SAFETY: it is what the state was given, which only this uses while it runs
+        let told = unsafe { &mut *told.cast::<Told>() };
+        if stage == libc::COPYFILE_ERR {
+            if what == libc::COPYFILE_COPY_XATTR && passed_over(state, &error) {
+                return libc::COPYFILE_CONTINUE;
+            }
+            told.failed = Some(error);
+            return libc::COPYFILE_QUIT;
+        }
+        let mut copied: libc::off_t = 0;
+        if what == libc::COPYFILE_COPY_DATA {
+            let copied = (&raw mut copied).cast();
+            // SAFETY: `state` is the one of this copy, and what it has copied is an `off_t`
+            unsafe { libc::copyfile_state_get(state, libc::COPYFILE_STATE_COPIED as u32, copied) };
+        }
+        match told.file.reached(copied.max(0) as u64) {
+            true => libc::COPYFILE_CONTINUE,
+            false => {
+                told.stopped = true;
+                libc::COPYFILE_QUIT
+            }
+        }
+    }
+    /// Whether `copyfile` goes on after `error` on an extended attribute without a callback: one
+    /// that is gone since it was listed, and the quarantine, which the system keeps itself
+    fn passed_over(state: copyfile_state_t, error: &io::Error) -> bool {
+        let mut name: *const c_char = std::ptr::null();
+        let to = (&raw mut name).cast();
+        // SAFETY: `state` is the one of this copy, and the name is its own, or none
+        unsafe { libc::copyfile_state_get(state, libc::COPYFILE_STATE_XATTRNAME as u32, to) };
+        // SAFETY: a name ends with a 0
+        let name = (!name.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(name) });
+        error.raw_os_error() == Some(libc::ENOATTR) || name == Some(c"com.apple.quarantine")
+    }
+
+    /// Frees it, however the copy ends
+    struct State(copyfile_state_t);
+    impl Drop for State {
+        fn drop(&mut self) {
+            // SAFETY: `copyfile_state_alloc` gave it, and it is freed once
+            unsafe { libc::copyfile_state_free(self.0) };
+        }
+    }
+
+    let (from, to) = (c_path(src)?, c_path(dst)?);
+    let mut told = Told {
+        file: told,
+        stopped: false,
+        failed: None,
+    };
+    // SAFETY: it takes nothing
+    let state = State(unsafe { libc::copyfile_state_alloc() });
+    if state.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let tell: extern "C" fn(_, _, _, _, _, _) -> _ = tell;
+    // SAFETY: the callback is one as `copyfile` calls it, and `told` is there until it is done;
+    // both paths end with a 0
+    let copied = unsafe {
+        let set = |what: c_int, to| libc::copyfile_state_set(state.0, what as u32, to);
+        set(libc::COPYFILE_STATE_STATUS_CB, tell as *const c_void);
+        set(
+            libc::COPYFILE_STATE_STATUS_CTX,
+            (&raw mut told).cast_const().cast(),
+        );
+        libc::copyfile(from.as_ptr(), to.as_ptr(), state.0, flags)
+    };
+    match copied {
+        0 => Ok(()),
+        _ if told.stopped => Err(crate::progress::stopped()),
+        _ => Err(told.failed.unwrap_or_else(io::Error::last_os_error)),
+    }
+}
+
 /// Whether `path` is the `._` file macOS keeps the extended attributes of the file next to it
 /// in (`._a` of `a`), on a volume that can not keep them (an SMB share without streams, FAT),
 /// where a dir lists it: copying the file copies them (`fs::copy` on macOS, as `copyfile`
 /// does), and macOS makes the `._` file again where it has to, so a copy of it would be one
 /// more file on a volume that keeps them
-fn apple_double(path: &Path) -> bool {
+pub(crate) fn apple_double(path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
     };
@@ -1038,6 +1275,59 @@ fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     fs::copy(src, dst).map(|_| ())
+}
+
+/// Whether `src` can not be renamed to `dst`, as that is on another volume, but is copied there (see
+/// [`rename`]); `volumes` keeps what volume each dir is on
+pub(crate) fn on_other_volume(src: &Path, dst: &Path, volumes: &mut Volumes) -> bool {
+    let (Some(from), Some(to)) = (src.parent(), dst.parent()) else {
+        return false;
+    };
+    if from == to {
+        return false;
+    }
+    let mut on = |dir: &Path| match volumes.get(dir) {
+        Some(&volume) => volume,
+        None => {
+            // one that is not made yet will be where the closest that is there is
+            let volume = volume(trash::closest_there(dir)).ok();
+            volumes.insert(dir.to_path_buf(), volume);
+            volume
+        }
+    };
+    matches!((on(from), on(to)), (Some(from), Some(to)) if from != to)
+}
+
+/// The number of the volume the dir `path` (or what a link there leads to) is on
+#[cfg(unix)]
+fn volume(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(path.metadata()?.dev())
+}
+
+#[cfg(windows)]
+fn volume(path: &Path) -> io::Result<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    let dir = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(real(path))?;
+    // SAFETY: all zeros is a valid `BY_HANDLE_FILE_INFORMATION` (numbers)
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open while `dir` is
+    match unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(info.dwVolumeSerialNumber.into()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume(_path: &Path) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Whether `a` and `b` are the same file, a link compared as itself, not what it points to

@@ -6,6 +6,7 @@ use crate::disk::on_disk;
 use crate::drives::{drive_name, is_drive_root, is_drives};
 use crate::error::io_error;
 use crate::pattern::{View, Walked};
+use crate::progress::{Copies, Temps, is_stop, temps};
 use crate::spelling::Spelling;
 use crate::sync::{FileKey, Seen};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,7 @@ mod pattern;
 mod permissions;
 mod planner;
 mod preview;
+mod progress;
 #[cfg(windows)]
 mod recycle;
 mod serde_path;
@@ -53,6 +55,7 @@ pub use error::{
 pub use location::{Completion, Location};
 pub use pattern::{Limits, Pattern};
 pub use preview::{FindDir, FindIndex};
+pub use progress::{Progress, SoFar};
 pub use shown::shown_name;
 use sort::OnDisk;
 pub use sort::{Metadata, Sort, SortBy, disk_size};
@@ -475,6 +478,11 @@ pub struct Koil {
     /// What is told of each step, while [`Koil::recording`] runs them
     record: Option<Recorder>,
 
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
+    /// What is told how far an apply or an undo is, in [`Koil::with_progress`]
+    progress: Option<Arc<Progress>>,
+
     #[builder(default = pattern::user_library(), setter(skip))]
     #[serde(skip, default = "pattern::user_library")]
     /// The user's `Library` dir on macOS, which a pattern opened above it does not search (see
@@ -582,6 +590,7 @@ impl Koil {
     /// then it fails with an [`io::ErrorKind::Interrupted`] soon after, and nothing changes
     /// What the system is asked for is waited for (a share whose server is gone)
     /// Not for an apply or an undo: they run all the same, and only what they read after fails
+    /// (see [`Koil::with_progress`] for stopping one)
     pub fn until<T>(&mut self, stop: Arc<AtomicBool>, read: impl FnOnce(&mut Koil) -> T) -> T {
         let before = self.stop.replace(stop);
         let result = read(self);
@@ -1495,6 +1504,9 @@ impl Koil {
     /// A delete where there is no trash deletes for good what `for_good` allows (see
     /// [`can_delete`] for what it does not)
     /// If one fails, the rest are not run, and the ones that ran can still be undone
+    /// Tells [`Koil::with_progress`]' progress how far it is, and once that stops it, the rest
+    /// are not run either ([`KoilError::ApplyStopped`]), but never halfway through a cycle
+    /// (see [`temps`])
     /// Gives whether each that ran moved or deleted a dir, and how it ended
     fn run(
         &mut self,
@@ -1506,7 +1518,29 @@ impl Koil {
         let mut steps = Vec::new();
         let mut result = Ok(());
         let mut removed = HashSet::new();
+        let Temps { halfway, from_temp } =
+            temps(actions.iter().map(|a| (a.removes(), a.creates())));
+        // each change once, as [`Koil::changes`] has them
+        let total = from_temp.iter().filter(|&&rest| !rest).count();
+        let progress = self.telling(total, || actions.iter().filter_map(Copies::of));
         for (i, action) in actions.iter().enumerate() {
+            progress.set_halfway(halfway[i]);
+            // anything of what this one deletes for good
+            let mut partly = false;
+            let stopped = |partly: bool| {
+                let done = (actions[..i].iter().zip(&from_temp))
+                    .filter(|(_, rest)| !**rest)
+                    .map(|(action, _)| action.clone());
+                Err(KoilError::ApplyStopped {
+                    done: done.collect(),
+                    total,
+                    partly: (action.removes().filter(|_| partly)).map(Path::to_path_buf),
+                })
+            };
+            if progress.stops() {
+                result = stopped(false);
+                break;
+            }
             // before it is gone from there
             let was_dir = action.removes().is_some_and(Path::is_dir);
             if let Some(Recorder(record)) = &self.record
@@ -1522,9 +1556,10 @@ impl Koil {
                 Action::DeleteFile(path) | Action::DeleteDir(path)
                     if for_good.allows(path) && !trash::has_trash(path) =>
                 {
-                    apply::delete_for_good(path).map(|()| Some(Undo::Lost(path.clone())))
+                    apply::delete_for_good(path, &progress, &mut partly)
+                        .map(|()| Some(Undo::Lost(path.clone())))
                 }
-                _ => action.run(),
+                _ => action.run_telling(&progress),
             };
             match ran {
                 Ok(step) => {
@@ -1538,6 +1573,13 @@ impl Koil {
                     steps.extend(step);
                     were_dirs.push(was_dir);
                     removed.extend(action.removes().map(Path::to_path_buf));
+                    if !from_temp[i] {
+                        progress.add_done();
+                    }
+                }
+                Err(source) if is_stop(&source) => {
+                    result = stopped(partly);
+                    break;
                 }
                 Err(source) => {
                     result = Err(KoilError::ApplyFailed {
@@ -1561,8 +1603,10 @@ impl Koil {
     /// once it ran, and an apply out of the history once it has none left, if
     /// [`apply::check`] says they can all run (else nothing runs:
     /// [`KoilError::UndoBlocked`]). Gives the steps that ran, each with whether it moved or
-    /// trashed a dir, and how it ended: if a step failed, the ones after it did not run, and stay in their applies, so they can be
-    /// undone later
+    /// trashed a dir, and how it ended: if a step failed, the ones after it did not run, and
+    /// stay in their applies, so they can be undone later, and so do those not run yet once
+    /// [`Koil::with_progress`]' progress stops it ([`KoilError::UndoStopped`]), as it stops
+    /// [`Koil::run`]
     fn revert(
         &mut self,
         order: &[(usize, Vec<usize>)],
@@ -1576,6 +1620,7 @@ impl Koil {
         }
         disk::once(|| apply::check(steps(), &trash::Contents::default(), for_good))
             .map_err(|(step, blocked)| KoilError::UndoBlocked { step, blocked })?;
+        let progress = self.telling(total, || steps().filter_map(Copies::of_undo));
 
         let mut ran = Vec::new();
         let mut result = Ok(());
@@ -1584,8 +1629,21 @@ impl Koil {
             let time = self.undo[*i].time;
             let steps = std::mem::take(&mut self.undo[*i].steps);
             let mut done = vec![false; steps.len()];
-            for &k in picked {
+            // of this apply alone: one undone before it can put something at a path that this
+            // one takes it from, which is no temp path
+            let halfway = temps(picked.iter().map(|&k| steps[k].moves())).halfway;
+            for (&k, halfway) in picked.iter().zip(halfway) {
                 let step = &steps[k];
+                progress.set_halfway(halfway);
+                if progress.stops() {
+                    result = Err(KoilError::UndoStopped {
+                        done: ran.len(),
+                        total,
+                        partly: None,
+                    });
+                    break;
+                }
+                let mut partly = false;
                 let mut was_dir = false;
                 if let Undo::Trash(path) | Undo::Rename(path, _) = step {
                     removed.insert(path.clone());
@@ -1600,11 +1658,20 @@ impl Koil {
                 }
                 let undone = match step {
                     Undo::Trash(path) if for_good.allows(path) && !trash::has_trash(path) => {
-                        apply::delete_for_good(path)
+                        apply::delete_for_good(path, &progress, &mut partly)
                     }
-                    _ => step.run(),
+                    _ => step.run_telling(&progress),
                 };
                 if let Err(source) = undone {
+                    if is_stop(&source) {
+                        result = Err(KoilError::UndoStopped {
+                            done: ran.len(),
+                            total,
+                            partly: (step.paths().first().filter(|_| partly))
+                                .map(|p| p.to_path_buf()),
+                        });
+                        break;
+                    }
                     result = Err(KoilError::UndoFailed {
                         step: step.clone(),
                         done: ran.len(),
@@ -1620,6 +1687,7 @@ impl Koil {
                     });
                 }
                 done[k] = true;
+                progress.add_done();
                 ran.push((step.clone(), was_dir));
             }
             // the apply keeps the steps that did not run
@@ -1638,6 +1706,22 @@ impl Koil {
         }
         self.unsee(&removed);
         Ok((ran, result))
+    }
+
+    /// What an apply or an undo that makes `total` changes tells how far it is, which starts now:
+    /// [`Koil::with_progress`]' progress, with how much its steps in `copies` copy, else one that
+    /// nothing asks, nor stops
+    fn telling<'a, C: Iterator<Item = Copies<'a>>>(
+        &self,
+        total: usize,
+        copies: impl FnOnce() -> C,
+    ) -> Arc<Progress> {
+        let Some(progress) = &self.progress else {
+            return Arc::default();
+        };
+        progress.start(total);
+        progress.count_copies(copies());
+        Arc::clone(progress)
     }
 
     /// Forget what was seen at the paths in `removed` and inside them, which were moved away or

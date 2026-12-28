@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::apply::leave_home;
+use crate::progress::Progress;
 use std::collections::BTreeMap;
 use tempfile::TempDir;
 
@@ -10,7 +11,7 @@ use tempfile::TempDir;
 /// - `b` (contains "b")
 /// - `dir/x` (contains "x")
 /// - `dir/sub/y` (contains "y")
-fn test_temp_dir() -> TempDir {
+pub(super) fn test_temp_dir() -> TempDir {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     fs::create_dir_all(root.join("dir/sub")).unwrap();
@@ -21,8 +22,19 @@ fn test_temp_dir() -> TempDir {
     temp
 }
 
+/// [`crate::apply::move_across`], which nothing stops
+fn move_across(src: &Path, dst: &Path) -> io::Result<()> {
+    crate::apply::move_across(src, dst, &Progress::default())
+}
+
+/// [`crate::apply::delete_for_good`], which nothing stops
+#[cfg(windows)]
+fn delete_for_good(path: &Path) -> io::Result<()> {
+    crate::apply::delete_for_good(path, &Progress::default(), &mut false)
+}
+
 /// Koil with `temp` opened
-fn temp_koil(temp: &TempDir) -> Koil {
+pub(super) fn temp_koil(temp: &TempDir) -> Koil {
     let mut koil = Koil::default();
     koil.open(temp.path()).unwrap();
     koil
@@ -31,7 +43,7 @@ fn temp_koil(temp: &TempDir) -> Koil {
 /// Every path inside `root`, relative to it, with the contents of files (`None` for dirs)
 /// But the `._` files macOS keeps a file's extended attributes in, on a volume that can not
 /// keep them (a share, see [`test_share`])
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<String>> {
+pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<String>> {
     fn walk(root: &Path, dir: &Path, result: &mut BTreeMap<PathBuf, Option<String>>) {
         for item in fs::read_dir(dir).unwrap() {
             let path = item.unwrap().path();
@@ -1576,7 +1588,7 @@ fn test_create_now_needs_other_changes() {
 }
 
 /// What [`snapshot`] gives for `paths`
-fn tree(paths: &[(&str, Option<&str>)]) -> BTreeMap<PathBuf, Option<String>> {
+pub(super) fn tree(paths: &[(&str, Option<&str>)]) -> BTreeMap<PathBuf, Option<String>> {
     (paths.iter())
         .map(|(p, c)| (PathBuf::from(p), c.map(str::to_string)))
         .collect()
@@ -1904,7 +1916,7 @@ fn test_move_across() {
     }
     let before = snapshot(&root.join("dir"));
 
-    crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap();
+    move_across(&root.join("dir"), &root.join("moved")).unwrap();
     assert!(!root.join("dir").exists());
     assert_eq!(before, snapshot(&root.join("moved")));
     for (path, time) in times {
@@ -1923,7 +1935,7 @@ fn test_move_across() {
     }
 
     // a file, with the time it had
-    crate::apply::move_across(&root.join("a"), &root.join("moved/a")).unwrap();
+    move_across(&root.join("a"), &root.join("moved/a")).unwrap();
     assert!(!root.join("a").exists());
     assert_eq!("a", fs::read_to_string(root.join("moved/a")).unwrap());
     assert_eq!(1_000_000_000, modified(&root.join("moved/a")));
@@ -1993,7 +2005,7 @@ fn test_copy_keeps_what_is_with_a_dir() {
     // what is in `sub` can be removed again, so it is moved
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o750)).unwrap();
     let kept = [&dir, &sub].map(|dir| kept_with(dir));
-    crate::apply::move_across(&dir, &root.join("moved")).unwrap();
+    move_across(&dir, &root.join("moved")).unwrap();
     assert_eq!(kept, has("moved"));
 }
 
@@ -2014,7 +2026,7 @@ fn test_move_across_of_what_is_read_only() {
         fs::set_permissions(&path, permissions).unwrap();
     }
     let before = snapshot(&root.join("dir"));
-    crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap();
+    move_across(&root.join("dir"), &root.join("moved")).unwrap();
     assert!(!root.join("dir").exists());
     assert_eq!(before, snapshot(&root.join("moved")));
     for part in parts {
@@ -2028,10 +2040,10 @@ fn test_move_across_of_what_is_read_only() {
         let mut open = fs::OpenOptions::new();
         open.read(true).share_mode(1).open(&y).unwrap()
     };
-    crate::apply::delete_for_good(&root.join("moved/sub")).unwrap_err();
+    delete_for_good(&root.join("moved/sub")).unwrap_err();
     drop(held);
     assert!(read_only(&root.join("moved/sub")) && read_only(&y));
-    crate::apply::delete_for_good(&root.join("moved")).unwrap();
+    delete_for_good(&root.join("moved")).unwrap();
 }
 
 /// A junction is copied and moved to another drive as one on Windows, also in a dir, and to a dir
@@ -2064,7 +2076,7 @@ fn test_copy_a_junction() {
         ["in", "broken"].map(|name| goes_to(&format!("copy/{name}")))
     );
     assert_eq!("y", fs::read_to_string(root.join("copy/in/y")).unwrap());
-    crate::apply::move_across(&root.join("dir/in"), &root.join("moved")).unwrap();
+    move_across(&root.join("dir/in"), &root.join("moved")).unwrap();
     assert_eq!(links[0], goes_to("moved"));
     // and never what it goes to
     assert!(root.join("dir/sub/y").exists() && !root.join("dir/in").exists());
@@ -2162,7 +2174,7 @@ fn test_move_across_keeps_what_windows_does() {
         .unwrap();
     assert_eq!(was[0], lines("copy"));
     assert_ne!([old; 4], made("copy"));
-    crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap();
+    move_across(&root.join("dir"), &root.join("moved")).unwrap();
     assert_eq!(was, permissions("moved"));
     assert_eq!([old; 4], made("moved"));
 }
@@ -2209,15 +2221,15 @@ fn test_move_across_of_a_dir_that_is_in_use() {
     let before = snapshot(temp.path());
     let (dir, moved) = (temp.path().join("dir"), temp.path().join("moved"));
     let held = fs::File::open(dir.join("sub/y")).unwrap();
-    let error = crate::apply::move_across(&dir, &moved).unwrap_err();
+    let error = move_across(&dir, &moved).unwrap_err();
     assert!(!error.to_string().contains("was copied"), "{error}");
     assert_eq!(before, snapshot(temp.path()));
     drop(held);
     // also one with as long a name as one can be
     let long = temp.path().join("n".repeat(255));
-    crate::apply::move_across(&dir, &long).unwrap();
+    move_across(&dir, &long).unwrap();
     assert!(!dir.exists() && long.join("sub/y").exists());
-    crate::apply::move_across(&long, &moved).unwrap();
+    move_across(&long, &moved).unwrap();
     assert!(!long.exists() && moved.join("sub/y").exists());
 }
 
@@ -2238,7 +2250,7 @@ fn test_move_across_of_a_locked_file() {
     lock("uchg");
     for path in ["a", "dir/sub"] {
         let (from, to) = (temp.path().join(path), temp.path().join("moved"));
-        let error = crate::apply::move_across(&from, &to).unwrap_err();
+        let error = move_across(&from, &to).unwrap_err();
         assert_eq!(io::ErrorKind::PermissionDenied, error.kind(), "{path}");
         assert!(!error.to_string().contains("was copied"), "{error}");
         assert_eq!(before, snapshot(temp.path()));
@@ -2284,7 +2296,7 @@ fn test_move_across_never_overwrites() {
     let root = temp.path();
     let before = snapshot(root);
     for (src, dst) in [("a", "b"), ("a", "dir"), ("dir", "b"), ("dir/sub", "dir/x")] {
-        let error = crate::apply::move_across(&root.join(src), &root.join(dst)).unwrap_err();
+        let error = move_across(&root.join(src), &root.join(dst)).unwrap_err();
         assert_eq!(io::ErrorKind::AlreadyExists, error.kind(), "{src} -> {dst}");
     }
     assert_eq!(before, snapshot(root));
@@ -2304,14 +2316,14 @@ fn test_move_across_fails_whole() {
 
     // `dir/x` is copied, then `dir/sub/y` can not be read: what was copied is removed
     set_mode("dir/sub/y", 0o000);
-    let error = crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap_err();
+    let error = move_across(&root.join("dir"), &root.join("moved")).unwrap_err();
     assert_eq!(io::ErrorKind::PermissionDenied, error.kind());
     set_mode("dir/sub/y", 0o644);
     assert_eq!(before, snapshot(root));
 
     // `dir/sub/y` is copied, but nothing can be removed from `dir/sub`: the copy is removed
     set_mode("dir/sub", 0o555);
-    let error = crate::apply::move_across(&root.join("dir/sub/y"), &root.join("y")).unwrap_err();
+    let error = move_across(&root.join("dir/sub/y"), &root.join("y")).unwrap_err();
     assert_eq!(io::ErrorKind::PermissionDenied, error.kind());
     set_mode("dir/sub", 0o755);
     assert_eq!(before, snapshot(root));
@@ -2321,7 +2333,7 @@ fn test_move_across_fails_whole() {
     set_mode("dir/sub", 0o555);
     let first = fs::read_dir(root.join("dir")).unwrap().next().unwrap();
     let after = snapshot(&root.join("dir"));
-    let error = crate::apply::move_across(&root.join("dir"), &root.join("moved")).unwrap_err();
+    let error = move_across(&root.join("dir"), &root.join("moved")).unwrap_err();
     set_mode("dir/sub", 0o755);
     if first.unwrap().file_name() == "sub" {
         assert_eq!(before, snapshot(root));
@@ -2521,7 +2533,7 @@ fn test_retry_never_overwrites() {
 }
 
 /// Every change applying would make, as [`Koil::apply_only`] takes them
-fn all_changes(koil: &Koil) -> Vec<Action> {
+pub(super) fn all_changes(koil: &Koil) -> Vec<Action> {
     koil.changes().into_iter().map(|c| c.action).collect()
 }
 
@@ -2653,11 +2665,11 @@ fn test_undo_what_was_made_where_there_is_no_trash() {
 /// A new disk (an image, mounted out of Finder's sight), unmounted once dropped, with the dir it
 /// is mounted at
 #[cfg(target_os = "macos")]
-struct NewDisk(TempDir);
+pub(super) struct NewDisk(TempDir);
 
 #[cfg(target_os = "macos")]
 impl NewDisk {
-    fn new() -> NewDisk {
+    pub(super) fn new() -> NewDisk {
         let temp = tempfile::tempdir().unwrap();
         let image = temp.path().join("disk.dmg");
         let run = |args: &[&str], path: &Path| {
@@ -2679,7 +2691,7 @@ impl NewDisk {
         disk
     }
 
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         self.0.path().join("disk")
     }
 }
