@@ -2438,13 +2438,15 @@ impl Koil {
             if !written_elsewhere && self.taken(&path, index, &outcome) {
                 error(EntryErrorKind::AlreadyExists(name()));
             }
-            // a file that is not on disk yet, which something written elsewhere is inside (if it
-            // is on disk, that is inside what is there now)
+            // a file that something written elsewhere is inside: not on disk yet, or where a file
+            // is that moves away or is deleted, for the dir which that goes in (else that is
+            // inside what is there now)
             let is_dir = match index {
                 Some(index) => disk::is_dir(&self.ids[index]),
                 None => self.diff.without_id.get(&path) == Some(&true),
             };
-            if !is_dir && around_elsewhere.contains(key.as_ref()) && !on_disk(&path) {
+            let is_new = || !on_disk(&path) || outcome.takes_file(&path);
+            if !is_dir && around_elsewhere.contains(key.as_ref()) && is_new() {
                 error(EntryErrorKind::NotADirectory(name()));
             }
             let way = outcome.way(&path);

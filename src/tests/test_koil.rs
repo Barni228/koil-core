@@ -530,6 +530,41 @@ fn test_nested_create_inside_file_written_elsewhere() {
     koil.update(&entries).unwrap();
 }
 
+/// A dir is made where a file was moved away or deleted, for what goes in it, so nothing else can
+/// be there, though the file still is on disk: applying failed halfway
+#[test]
+fn test_file_where_a_file_becomes_a_dir() {
+    for deleted in [false, true] {
+        let mut koil = test_koil();
+        let (file, qwerty) = (id(&koil, "file"), id(&koil, "qwerty"));
+        let mut entries = test_dir_listing(&koil);
+        if deleted {
+            entries[1] = without_id("file/A");
+        } else {
+            entries[1] = with_id(file, "file/A");
+        }
+        koil.update(&entries).unwrap();
+        // the new dir's entry is last
+        let listing = koil.listing();
+        assert_eq!(Some(&without_id("file/")), listing.last());
+        for other in [with_id(qwerty, "file"), without_id("file")] {
+            let mut entries = listing.clone();
+            entries[3] = other;
+            assert_eq!(
+                vec![(3, EntryErrorKind::NotADirectory("file".into()))],
+                errors(koil.update(&entries).map(|_| koil.clone())),
+                "deleted: {deleted}"
+            );
+        }
+        // but the dir itself, or a dir, can
+        koil.update(&listing).unwrap();
+        let mut entries = listing.clone();
+        entries[3] = with_id(id(&koil, "dir"), "file");
+        entries.remove(0);
+        koil.update(&entries).unwrap();
+    }
+}
+
 #[test]
 fn test_invalid_names_fail() {
     let mut names = vec!["..", ".", "../A", "/A", "./A", "a/../b", "a/./b", ""];
