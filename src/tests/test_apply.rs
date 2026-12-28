@@ -779,9 +779,82 @@ fn test_undo_many_renumbered() {
         assert_eq!((k >= 500).then(|| why.clone()), step.blocked);
     }
 
+    // but only that one is stuck, as the others can run once it is out of the history
+    let stuck: Vec<usize> = (0..1000).filter(|&k| undoable.steps[k].stuck).collect();
+    assert_eq!(vec![500], stuck);
+
     fs::write(file(501), "500").unwrap();
     assert_eq!(1000, koil.undo().unwrap().changes);
     assert_eq!(before, snapshot(&root));
+
+    // with all of them gone, each is
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    for i in 0..=1000 {
+        let _ = fs::remove_file(file(i));
+    }
+    let undoable = koil.undoable().unwrap().remove(0);
+    assert!(undoable.steps.iter().all(|step| step.stuck));
+}
+
+/// A step that waits for one that can not run is stuck only if it can not run without it either:
+/// the ones that are stuck taken out of the history, the others can be undone
+#[test]
+fn test_undo_stuck_steps() {
+    let temp = test_temp_dir();
+    let mut koil = temp_koil(&temp);
+    let stuck = |koil: &Koil| -> Vec<Vec<(bool, bool)>> {
+        (koil.undoable().unwrap().iter())
+            .map(|u| (u.steps.iter().map(|s| (s.blocked.is_some(), s.stuck))).collect())
+            .collect()
+    };
+
+    // rename `dir` to `dir2`, make `dir2/new` in it, and rename `a` to `c`, then to `d`
+    let entries = [
+        keep(&koil, "a"),
+        keep(&koil, "b"),
+        with_id(id(&koil, "dir/"), "dir2/"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    let entries = [
+        keep(&koil, "a"),
+        keep(&koil, "b"),
+        keep(&koil, "dir2/"),
+        without_id("dir2/new"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    for (from, to) in [("a", "c"), ("c", "d")] {
+        let entries = [
+            with_id(id(&koil, from), to),
+            keep(&koil, "b"),
+            keep(&koil, "dir2/"),
+        ];
+        koil.update(&entries).unwrap();
+        koil.apply().unwrap();
+    }
+    assert_eq!(vec![vec![(false, false)]; 4], stuck(&koil));
+
+    // without `dir2/new`, `dir2` waits for it, but can be `dir` again once it is forgotten;
+    // without `d`, there is no `c` either to make `a` of
+    fs::remove_file(temp.path().join("dir2/new")).unwrap();
+    fs::remove_file(temp.path().join("d")).unwrap();
+    assert_eq!(
+        vec![
+            vec![(true, false)],
+            vec![(true, true)],
+            vec![(true, true)],
+            vec![(true, true)]
+        ],
+        stuck(&koil)
+    );
+
+    let left = koil.history()[..1].to_vec();
+    koil.set_history(left);
+    assert_eq!(vec![vec![(false, false)]], stuck(&koil));
+    koil.undo().unwrap();
+    assert!(temp.path().join("dir").exists());
 }
 
 #[test]

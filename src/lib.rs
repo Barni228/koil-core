@@ -401,6 +401,10 @@ pub struct UndoableStep {
     /// Why it can not be undone now, with the steps it needs (all of them, not only
     /// directly): the first step that can not run, and why, `None` if it can
     pub blocked: Option<(Undo, Blocked)>,
+    /// Whether it is blocked by itself: it could not be undone either if the other steps that
+    /// are were taken out of the history (with [`Koil::set_history`]), so a frontend that takes
+    /// all of these out leaves none that is blocked, and loses none that could be undone then
+    pub stuck: bool,
 }
 
 /// What opening a location would list, see [`Koil::preview`]
@@ -1243,9 +1247,17 @@ impl Koil {
                 starts[i] = at;
             }
         }
-        let steps = order.iter().map(|&(i, k)| &self.undo[i].steps[k]);
-        let blocked =
-            disk::once(|| apply::check_each(steps, &trash::Contents::default(), &ForGood::Any));
+        let steps = || order.iter().map(|&(i, k)| &self.undo[i].steps[k]);
+        let (blocked, stuck) = disk::once(|| {
+            let trash = trash::Contents::default();
+            let blocked = apply::check_each(steps(), &trash, &ForGood::Any);
+            // mostly none is, and then none has to be checked again
+            let stuck = match blocked.iter().any(Option::is_some) {
+                true => apply::check_stuck(steps(), &trash, &ForGood::Any),
+                false => vec![false; blocked.len()],
+            };
+            (blocked, stuck)
+        });
         let why = |at: usize| {
             let (i, k) = order[at];
             Some((self.undo[i].steps[k].clone(), blocked[at].clone()?))
@@ -1275,6 +1287,7 @@ impl Koil {
                     .map(|(k, needs)| UndoableStep {
                         needs,
                         blocked: first[starts[i] + k].and_then(why),
+                        stuck: stuck[starts[i] + k],
                     })
                     .collect(),
             })

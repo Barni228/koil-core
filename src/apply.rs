@@ -388,6 +388,26 @@ pub(crate) fn check_each<'a>(
         .collect()
 }
 
+/// Which of `steps` can not run even without the others that can not, as [`check`] tells it:
+/// each is checked with only the steps before it that can run, so one that needs a step that
+/// can not run is not one of them, if it can run without it
+pub(crate) fn check_stuck<'a>(
+    steps: impl IntoIterator<Item = &'a Undo>,
+    trash: &Contents,
+    for_good: &ForGood,
+) -> Vec<bool> {
+    let mut disk = Simulated::default();
+    (steps.into_iter())
+        .map(|step| {
+            let stuck = disk.check(step, trash, for_good).is_err();
+            if !stuck {
+                disk.run(step);
+            }
+            stuck
+        })
+        .collect()
+}
+
 /// The filesystem as some [`Undo`] steps would leave it, without running them
 #[derive(Default)]
 struct Simulated {
