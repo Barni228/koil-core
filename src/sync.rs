@@ -487,7 +487,11 @@ impl Koil {
                     edits.extend(remove(&same));
                     if !intent.targets.is_empty() {
                         edits.extend(remove(&changed));
-                        conflicts.push(conflict(ConflictKind::Gone, None));
+                        // user deleted it (see `delete_now`), whatever they did to it before
+                        let mut dirs = intent.path.ancestors();
+                        if !dirs.any(|dir| self.deleted_now.contains(dir)) {
+                            conflicts.push(conflict(ConflictKind::Gone, None));
+                        }
                     }
                     self.forget_change(index);
                     // nor listed, as a changed entry is, or the next update would delete it
@@ -587,6 +591,7 @@ impl Koil {
             }
         }
 
+        self.deleted_now.clear();
         Ok(Synced {
             edits,
             conflicts,
@@ -607,7 +612,7 @@ impl Koil {
     }
 
     /// The diff, and what is kept of those before it for user's undo
-    fn diffs_mut(&mut self) -> impl Iterator<Item = &mut Diff> {
+    pub(crate) fn diffs_mut(&mut self) -> impl Iterator<Item = &mut Diff> {
         [&mut self.diff, &mut self.taken_out]
             .into_iter()
             .chain(&mut self.elsewhere)

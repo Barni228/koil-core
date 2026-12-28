@@ -284,7 +284,7 @@ fn test_stop_a_delete_for_good() {
     let progress = stopping_once(|so_far| so_far.deleted >= 1);
     let result = delete(&mut koil, &progress);
     let message = result.as_ref().unwrap_err().message(|_| "dir".to_string());
-    let said = "Stopped, nothing was applied, but a part of `dir` was deleted for good";
+    let said = "Stopped, nothing was applied, but a part of `dir` was permanently deleted";
     assert_eq!(said, message);
     assert_eq!((vec![], 1, Some(dir.clone())), stopped(result));
     assert!(dir.exists());

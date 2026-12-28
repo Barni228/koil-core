@@ -137,6 +137,10 @@ temporary name.
   Otherwise the apply or undo changes nothing (`KoilError::NoTrash`, `Blocked::NoTrash`).
   What was deleted for good stays in the history as a step that can not be undone
   (`Undo::Lost`); the rest of its apply still can be.
+- **Deleting for good.** `delete_now` deletes paths for good at once, also where there is a
+  trash, and keeps the other changes pending; the next `sync` shows what is gone. It refuses
+  what a pending change still has to copy or move somewhere else, the home dir, and a disk
+  (`delete_steps` says so first, or what would be deleted, for a frontend to ask).
 - **Changes on disk.** `sync` reads the open dir again while the user is still editing,
   and returns how their listing should change to show what is on disk now: new entries,
   gone ones, and renamed or moved ones (found by their inode, or number on Windows),

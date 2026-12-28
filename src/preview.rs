@@ -266,6 +266,7 @@ impl Koil {
             diff: self.diff.clone(),
             elsewhere: Vec::new(),
             taken_out: Diff::default(),
+            deleted_now: HashSet::new(),
             undo: Vec::new(),
             seen: HashMap::new(),
             dirs_seen: Vec::new(),

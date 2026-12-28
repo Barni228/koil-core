@@ -120,8 +120,9 @@ pub enum Undo {
         #[serde(with = "crate::serde_path")] PathBuf,
         #[serde(with = "crate::serde_path")] PathBuf,
     ),
-    /// Bring back what the apply deleted for good, where there was no trash to move it to,
-    /// which can never run: it keeps what was done in the history, where it is blocked
+    /// Bring back what was deleted for good, where there was no trash to move it to, or as user
+    /// asked for that ([`Koil::delete_now`](crate::Koil::delete_now)), which can never run: it
+    /// keeps what was done in the history, where it is blocked
     /// ([`Blocked::DeletedForGood`]), and the other steps of its apply can still be undone
     Lost(#[serde(with = "crate::serde_path")] PathBuf),
 }
@@ -273,10 +274,12 @@ pub(crate) fn trashed_with_dir(steps: &[Undo]) -> Vec<bool> {
 }
 
 /// What may be deleted for good where there is no trash (see [`trash::has_trash`]): what user
-/// said may, or anything, to tell what else would stop an undo
+/// said may, or anything, to tell what else would stop an undo; or all of it is, also where there
+/// is one, as user asked for that (see [`Koil::delete_now`](crate::Koil::delete_now))
 pub(crate) enum ForGood<'a> {
     Any,
     Only(HashSet<&'a Path>),
+    Always,
 }
 
 impl<'a> ForGood<'a> {
@@ -287,14 +290,19 @@ impl<'a> ForGood<'a> {
     /// Whether `path` may be deleted for good, if it has to be
     pub(crate) fn allows(&self, path: &Path) -> bool {
         match self {
-            ForGood::Any => true,
+            ForGood::Any | ForGood::Always => true,
             ForGood::Only(paths) => paths.contains(path),
         }
     }
+
+    /// Whether `path` is deleted for good, not moved to the trash
+    pub(crate) fn takes(&self, path: &Path) -> bool {
+        matches!(self, ForGood::Always) || self.allows(path) && !trash::has_trash(path)
+    }
 }
 
-/// Delete what is at `path` for good, where there is no trash (see [`trash::has_trash`]) and
-/// user said so: a dir with everything in it, a link itself
+/// Delete what is at `path` for good, as there is no trash (see [`trash::has_trash`]) or it is not
+/// to go there, and user said so: a dir with everything in it, a link itself
 /// On Windows by its path as it is written: `x.` there, not `x`, which Windows reads it as
 /// Tells `progress` each file and dir it deletes, until that stops it, which leaves the rest of
 /// a dir: `removed` is then whether anything of it is gone
@@ -330,10 +338,7 @@ impl Blocked {
             Blocked::Missing(p) => format!("`{}` is gone", show(p)),
             Blocked::Taken(p) => format!("`{}` already exists", show(p)),
             Blocked::NotInTrash(p) => format!("`{}` is no longer in the trash", show(p)),
-            Blocked::DeletedForGood(p) => format!(
-                "`{}` was deleted for good, as it couldn't go to the trash",
-                show(p)
-            ),
+            Blocked::DeletedForGood(p) => format!("`{}` was permanently deleted", show(p)),
             Blocked::NoTrash(p) => format!("`{}` can't go to the trash", show(p)),
         }
     }
@@ -752,11 +757,27 @@ fn remove_source(src: &Path, removed: &mut bool) -> io::Result<()> {
 /// Sets `removed` once anything is gone, and tells `progress`, if there is one, which can stop it
 /// Each file and dir is retried while Windows refuses it (see [`retry`]), and what is read-only
 /// is not while it is removed, as Windows does not remove such a dir (nor a file, but on NTFS)
+/// Fails at a dir in it where another disk is mounted (see [`is_mounted`]), before anything on
+/// that is gone
 fn remove(path: &Path, removed: &mut bool, progress: Option<&Progress>) -> io::Result<()> {
+    remove_from(None, path, removed, progress)
+}
+
+/// [`remove`] what is at `path`, in the dir with the metadata `dir`, if that is removed too
+fn remove_from(
+    dir: Option<&fs::Metadata>,
+    path: &Path,
+    removed: &mut bool,
+    progress: Option<&Progress>,
+) -> io::Result<()> {
     if let Some(progress) = progress {
         progress.check()?;
     }
     let meta = path.symlink_metadata()?;
+    if dir.is_some_and(|dir| is_mounted(&meta, dir)) {
+        let why = format!("another disk is mounted at `{}`", shown(path));
+        return Err(io::Error::other(why));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -789,7 +810,7 @@ fn remove_writable(
         for item in fs::read_dir(path)? {
             // gone already: on a share, macOS removes the `._` file of a file's extended
             // attributes with it (see `apple_double`)
-            match remove(&item?.path(), removed, progress) {
+            match remove_from(Some(meta), &item?.path(), removed, progress) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 removed => removed?,
             }
@@ -813,6 +834,36 @@ fn remove_writable(
         progress.add_deleted();
     }
     Ok(())
+}
+
+/// Whether another disk is mounted at what has the metadata `meta`, in the dir with `dir`: what is
+/// in it is that disk's, and is not to go with the dir
+/// Not on Windows, where a disk mounted in a dir is a link there, which is removed as one
+#[cfg(unix)]
+fn is_mounted(meta: &fs::Metadata, dir: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.dev() != dir.dev()
+}
+
+#[cfg(not(unix))]
+fn is_mounted(_meta: &fs::Metadata, _dir: &fs::Metadata) -> bool {
+    false
+}
+
+/// Whether `path` is a disk's root, or where one is mounted, not something on the disk it is in
+/// (see [`is_mounted`])
+pub(crate) fn is_disk(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return true;
+    };
+    let metas = (real(path).symlink_metadata(), real(dir).metadata());
+    matches!(metas, (Ok(meta), Ok(dir)) if is_mounted(&meta, &dir))
+}
+
+/// Whether the home dir `home` is `path`, or is in it, however `path` is written (macOS has
+/// `/Users` at `/System/Volumes/Data/Users` too)
+pub(crate) fn has_home(path: &Path, home: &Path) -> bool {
+    (home.ancestors()).any(|dir| dir == path || same_file(dir, path).unwrap_or(false))
 }
 
 /// [`copy`] `src` to `dst`, which must be free, or nothing: if it fails, what was copied before

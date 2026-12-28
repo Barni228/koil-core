@@ -62,6 +62,7 @@ fn keep(koil: &Koil, name: &str) -> Entry {
 }
 
 mod test_apply;
+mod test_delete_now;
 mod test_diff;
 mod test_disk;
 mod test_elsewhere;

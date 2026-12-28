@@ -69,12 +69,16 @@ pub enum KoilError {
         /// How many actions ran before this one, they can be undone
         done: usize,
         total: usize,
+        /// Whether `action` was deleting a dir for good, and a part of that is gone, which can not
+        /// be undone
+        partly: bool,
         #[source]
         source: io::Error,
     },
 
-    /// [`Progress::stop`](crate::Progress::stop) stopped an apply, or a
-    /// [`Koil::create_now`](crate::Koil::create_now), before all of it was done
+    /// [`Progress::stop`](crate::Progress::stop) stopped an apply, a
+    /// [`Koil::create_now`](crate::Koil::create_now) or a
+    /// [`Koil::delete_now`](crate::Koil::delete_now), before all of it was done
     ApplyStopped {
         /// The actions that ran before it, which can be undone, each change once (the first step
         /// of one that takes two, through a temp path)
@@ -130,6 +134,17 @@ pub enum KoilError {
     /// [`trash::has_trash`](crate::trash::has_trash)), which it was not allowed to delete for
     /// good, so nothing was applied
     NoTrash(PathBuf),
+
+    /// [`Koil::delete_now`](crate::Koil::delete_now) was given a path that this change, which is
+    /// not applied yet, copies or moves something from, and could not anymore
+    TakenFrom(Action),
+
+    /// [`Koil::delete_now`](crate::Koil::delete_now) was given the home dir, or a dir it is in
+    HasHome(PathBuf),
+
+    /// [`Koil::delete_now`](crate::Koil::delete_now) was given a disk (a drive on Windows, or the
+    /// dir where one is mounted), not something on it
+    IsDisk(PathBuf),
 }
 
 impl KoilError {
@@ -144,11 +159,18 @@ impl KoilError {
                 action,
                 done,
                 total,
+                partly,
                 ..
-            } => format!(
-                "Failed to {}, {done} of {total} changes were applied",
-                action.message(show)
-            ),
+            } => {
+                let partly = match partly {
+                    true => ", but a part of it was permanently deleted",
+                    false => "",
+                };
+                format!(
+                    "Failed to {}, {done} of {total} changes were applied{partly}",
+                    action.message(show)
+                )
+            }
             KoilError::ApplyStopped {
                 done,
                 total,
@@ -181,6 +203,11 @@ impl KoilError {
                 show(p)
             ),
             KoilError::NoTrash(p) => format!("`{}` can't go to the trash", show(p)),
+            KoilError::TakenFrom(action) => {
+                format!("`{}` has to be applied first", action.message(show))
+            }
+            KoilError::HasHome(p) => format!("`{}` is your home folder, or has it in it", show(p)),
+            KoilError::IsDisk(p) => format!("`{}` is a disk, not something on one", show(p)),
         }
     }
 }
@@ -192,7 +219,7 @@ fn stopped_message(done: usize, total: usize, partly: Option<String>, made: &str
         done => format!("{done} of {total} changes were {made}"),
     };
     match partly {
-        Some(dir) => format!("Stopped, {done}, but a part of `{dir}` was deleted for good"),
+        Some(dir) => format!("Stopped, {done}, but a part of `{dir}` was permanently deleted"),
         None => format!("Stopped, {done}"),
     }
 }

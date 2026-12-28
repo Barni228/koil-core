@@ -470,6 +470,12 @@ pub struct Koil {
 
     #[builder(default, setter(skip))]
     #[serde(skip)]
+    /// What [`Koil::delete_now`] deleted since the last [`Koil::sync`], which then does not say
+    /// that it is gone
+    deleted_now: HashSet<PathBuf>,
+
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
     /// What stops reading the open dir, while [`Koil::until`] reads it
     stop: Option<Arc<AtomicBool>>,
 
@@ -1036,6 +1042,80 @@ impl Koil {
         self.run_keeping(&steps, &ForGood::only(&[]))
     }
 
+    /// What [`Koil::delete_now`] would run to delete what is at `paths` (as [`Koil::path_of`]
+    /// gives them): a delete each, in their order, but none for what is in a dir that another
+    /// deletes
+    /// Fails with [`KoilError::TakenFrom`] if a change copies one of them, or something in it,
+    /// to somewhere else, or moves something out of it: once it is gone, that could not be
+    /// applied, and what user took out of a dir would be gone with it. Not if one of them is
+    /// renamed itself, which its delete takes the place of
+    /// Fails too for what is never meant: the home dir, or a dir it is in
+    /// ([`KoilError::HasHome`]), and a disk ([`KoilError::IsDisk`])
+    pub fn delete_steps(&self, paths: &[impl AsRef<Path>]) -> Result<Vec<Action>, KoilError> {
+        let given: HashSet<&Path> = paths.iter().map(AsRef::as_ref).collect();
+        let goes = |path: &Path| path.ancestors().any(|dir| given.contains(dir));
+        let taken = (self.diff.clone().actions().into_iter()).find(|action| match action {
+            Action::Copy(from, to) => goes(from) && !goes(to),
+            Action::Rename(from, to) => goes(from) && !given.contains(from.as_path()) && !goes(to),
+            _ => false,
+        });
+        if let Some(action) = taken {
+            return Err(KoilError::TakenFrom(action));
+        }
+        let home = std::env::home_dir().filter(|home| !home.as_os_str().is_empty());
+        let mut seen = HashSet::new();
+        let mut steps = Vec::new();
+        for path in paths.iter().map(AsRef::as_ref) {
+            let in_another = path.ancestors().skip(1).any(|dir| given.contains(dir));
+            if in_another || !seen.insert(path) {
+                continue;
+            }
+            // a link to one is only a link
+            let is_dir = disk::real(path)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir());
+            if is_dir
+                && home
+                    .as_deref()
+                    .is_some_and(|home| apply::has_home(path, home))
+            {
+                return Err(KoilError::HasHome(path.to_path_buf()));
+            }
+            if is_dir && apply::is_disk(path) {
+                return Err(KoilError::IsDisk(path.to_path_buf()));
+            }
+            steps.push(match is_dir {
+                true => Action::DeleteDir(path.to_path_buf()),
+                false => Action::DeleteFile(path.to_path_buf()),
+            });
+        }
+        Ok(steps)
+    }
+
+    /// Delete what is at `paths` on disk for good now (see [`Koil::delete_steps`]), rather than
+    /// move it to the trash when the changes are applied: also where there is a trash, so a
+    /// frontend calls it only once user said so
+    /// Every change stays pending, but those to what is gone, and the listing stays as it is: the
+    /// next [`Koil::sync`] shows what is gone, keeping what user edits, as it does when another
+    /// program deleted it, but without a conflict for what user did to it
+    /// It is in [`Koil::history`], but can not be undone ([`Undo::Lost`]). If something can not be
+    /// deleted, the rest is not either
+    pub fn delete_now(&mut self, paths: &[impl AsRef<Path>]) -> Result<Report, KoilError> {
+        let steps = self.delete_steps(paths)?;
+        let (were_dirs, result) = self.run(&steps, &ForGood::Always);
+        self.deleted_now
+            .extend(steps.iter().filter_map(Action::removes).map(PathBuf::from));
+        for diff in self.diffs_mut() {
+            // only those that ran
+            diff.after_steps(steps.iter().zip(were_dirs.iter().copied()));
+        }
+        result?;
+        Ok(Report {
+            changes: steps.len(),
+            warning: None,
+        })
+    }
+
     /// What applying copies to `path`, if it does: `path` is written with the ID of a file (or
     /// dir) that stays where it is, or is renamed to another of its paths
     /// A frontend opens it only once it is copied (with [`Koil::create_now`]), as a new file,
@@ -1501,8 +1581,8 @@ impl Koil {
     }
 
     /// Run `actions` in order, and remember the steps that revert them for [`Koil::undo`]
-    /// A delete where there is no trash deletes for good what `for_good` allows (see
-    /// [`can_delete`] for what it does not)
+    /// A delete deletes for good what `for_good` says (see [`can_delete`] for what it does not
+    /// allow where there is no trash)
     /// If one fails, the rest are not run, and the ones that ran can still be undone
     /// Tells [`Koil::with_progress`]' progress how far it is, and once that stops it, the rest
     /// are not run either ([`KoilError::ApplyStopped`]), but never halfway through a cycle
@@ -1553,9 +1633,7 @@ impl Koil {
                 });
             }
             let ran = match action {
-                Action::DeleteFile(path) | Action::DeleteDir(path)
-                    if for_good.allows(path) && !trash::has_trash(path) =>
-                {
+                Action::DeleteFile(path) | Action::DeleteDir(path) if for_good.takes(path) => {
                     apply::delete_for_good(path, &progress, &mut partly)
                         .map(|()| Some(Undo::Lost(path.clone())))
                 }
@@ -1586,6 +1664,7 @@ impl Koil {
                         action: action.clone(),
                         done: i,
                         total: actions.len(),
+                        partly,
                         source,
                     });
                     break;
@@ -1657,7 +1736,7 @@ impl Koil {
                     });
                 }
                 let undone = match step {
-                    Undo::Trash(path) if for_good.allows(path) && !trash::has_trash(path) => {
+                    Undo::Trash(path) if for_good.takes(path) => {
                         apply::delete_for_good(path, &progress, &mut partly)
                     }
                     _ => step.run_telling(&progress),
@@ -2537,6 +2616,7 @@ fn can_move(actions: &[Action]) -> Result<(), KoilError> {
             action: action.clone(),
             done: 0,
             total: actions.len(),
+            partly: false,
             source: apply::into_itself(from, to),
         }),
         _ => Ok(()),

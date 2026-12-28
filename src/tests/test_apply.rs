@@ -3125,6 +3125,7 @@ fn test_messages() {
         action: copy,
         done: 1,
         total: 3,
+        partly: false,
         source: io::Error::other("why"),
     };
     let said = "Failed to copy <elsewhere> -> <a>, 1 of 3 changes were applied";
