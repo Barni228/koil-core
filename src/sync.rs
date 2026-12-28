@@ -276,6 +276,8 @@ struct Intent {
     is_dir: bool,
     /// Its entries in the listing
     listed: Vec<Entry>,
+    /// Whether one of them moves it there (see [`Id::moving`])
+    moves: bool,
     /// Whether it stays where it is (maybe with copies elsewhere)
     stays: bool,
     /// Every other path user put it at
@@ -322,7 +324,7 @@ impl Koil {
                 is_dir: conflict.is_dir,
             })
         };
-        match (conflict.kind, &conflict.to) {
+        let edits = match (conflict.kind, &conflict.to) {
             (ConflictKind::Deleted, Some(to)) if in_listing => {
                 entry(to).map(Edit::Remove).into_iter().collect()
             }
@@ -344,7 +346,9 @@ impl Koil {
             }
             (ConflictKind::Taken, Some(to)) => entry(to).map(Edit::Remove).into_iter().collect(),
             _ => Vec::new(),
-        }
+        };
+        self.diff.tidy();
+        edits
     }
 
     /// What a frontend should watch, to call [`Koil::sync`] when something there changes on
@@ -533,8 +537,9 @@ impl Koil {
                     conflicts.push(conflict(ConflictKind::Deleted, Some(now)));
                 }
                 Some(now) => {
-                    // the next update renames it from where it is now, not copies it
-                    if !in_listing {
+                    // the next update renames it from where it is now, not copies it, as it does
+                    // one that its entries move anyway
+                    if !in_listing && !intent.moves {
                         self.diff.set_before(index, now.clone());
                     }
                     conflicts.push(conflict(ConflictKind::Renamed, Some(now)));
@@ -575,7 +580,7 @@ impl Koil {
             };
             let path = dir.join(&to.name);
             let others: Vec<Entry> = (wrote.get(&path).into_iter().flatten())
-                .filter(|e| e.id != to.id)
+                .filter(|e| e.id.map(Id::plain) != to.id.map(Id::plain))
                 .map(|&e| e.clone())
                 .collect();
             if let (Some(id), false) = (to.id, others.is_empty()) {
@@ -621,7 +626,7 @@ impl Koil {
     /// Take the change of `index` back, also where [`Koil::keep_elsewhere`] kept it
     fn forget_change(&mut self, index: usize) {
         for diff in self.diffs_mut() {
-            diff.with_id.remove(&index);
+            diff.forget(index);
         }
     }
 
@@ -653,17 +658,23 @@ impl Koil {
         };
         let mut targets: Vec<PathBuf> = (entries.iter())
             .map(|e| self.current_dir.join(&e.name))
-            .chain(others)
+            .chain(others.iter().cloned())
             .collect();
+        let moves_here = |e: &Entry| e.id.is_some_and(Id::is_moving);
+        let is_moved = entries.iter().any(moves_here)
+            || others.iter().any(|p| self.diff.is_moving_to(index, p));
         // written in this listing from another dir, so it stays there (see `update`)
-        if !listed && !self.diff.with_id.contains_key(&index) {
+        let is_from_elsewhere = !listed && !self.diff.with_id.contains_key(&index);
+        let was_moved = self.diff.moving(index).next().is_some();
+        if !is_moved && (is_from_elsewhere || was_moved) {
             targets.push(path.clone());
         }
-        let stays = targets.contains(&path);
+        let stays = targets.contains(&path) && (listed || !is_moved);
         targets.retain(|t| *t != path);
         Intent {
             path,
             is_dir,
+            moves: entries.iter().any(moves_here),
             listed: entries,
             stays,
             targets,
@@ -799,15 +810,7 @@ impl Koil {
             follow(dir);
         }
         for diff in self.diffs_mut() {
-            for (before, afters) in diff.with_id.values_mut() {
-                follow(before);
-                afters.iter_mut().for_each(follow);
-            }
-            let created = std::mem::take(&mut diff.without_id);
-            for (mut path, is_dir) in created {
-                follow(&mut path);
-                diff.without_id.insert(path, is_dir);
-            }
+            diff.each_path(follow);
         }
         let undoes =
             |step: &Undo| matches!(step, Undo::Rename(at, back) if at == to && back == from);

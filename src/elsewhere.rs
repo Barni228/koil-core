@@ -93,29 +93,26 @@ impl Koil {
 
     /// The changes made in other listings, or in this one as names that it does not show (like
     /// `dir/a`): the diff without the open one's (which shows `view`)
+    /// What only this one has an entry for to move it here (see [`crate::Id::moving`]) is not
+    /// gone from where it was in any other, so it stays there
     pub(crate) fn diff_elsewhere(&self, view: &View) -> Diff {
-        let with_id = self
-            .diff
-            .with_id
-            .iter()
-            .filter_map(|(&index, (before, afters))| {
-                let is_dir = disk::is_dir(&self.ids[index]);
-                let afters: Vec<PathBuf> = (afters.iter())
-                    .filter(|p| !view.contains(p, is_dir))
-                    .cloned()
-                    .collect();
-                // not if before and after are from this listing, nor if they are the same
-                let elsewhere = (!afters.is_empty() || !view.contains(before, is_dir))
-                    && afters.as_slice() != [before.as_path()];
-                elsewhere.then(|| (index, (before.clone(), afters)))
-            });
-        let without_id = (self.diff.without_id.iter())
-            .filter(|&(p, &is_dir)| !view.contains(p, is_dir))
-            .map(|(p, is_dir)| (p.clone(), *is_dir));
-        Diff {
-            with_id: with_id.collect(),
-            without_id: without_id.collect(),
-        }
+        let mut elsewhere = self.diff.clone();
+        let mut stay = Vec::new();
+        elsewhere.with_id.retain(|&index, (before, afters)| {
+            let is_dir = disk::is_dir(&self.ids[index]);
+            let moved = self.diff.is_moving(index);
+            afters.retain(|p| !view.contains(p, is_dir));
+            let from_here = view.contains(before, is_dir);
+            if moved && !from_here && !afters.iter().any(|p| self.diff.is_moving_to(index, p)) {
+                stay.push(index);
+            }
+            // not if before and after are from this listing, nor if they are the same
+            (!afters.is_empty() || !from_here) && afters.as_slice() != [before.as_path()]
+        });
+        (elsewhere.without_id).retain(|p, &mut is_dir| !view.contains(p, is_dir));
+        elsewhere.stay(&stay);
+        elsewhere.tidy();
+        elsewhere
     }
 
     /// Take back what goes in the new dirs that the listing had with `old` as the diff, and that
@@ -152,6 +149,14 @@ impl Koil {
         }
         let in_gone = |path: &PathBuf| gone.iter().any(|dir| path.starts_with(dir));
         self.diff.without_id.retain(|path, _| !in_gone(path));
+        // copied to another dir as well, which is not moved there then
+        let mut not_moved = Vec::new();
+        for (&index, (_, afters)) in &self.diff.with_id {
+            let mut to = self.diff.moving(index).peekable();
+            if to.peek().is_some() && to.all(in_gone) && !afters.iter().all(in_gone) {
+                not_moved.push(index);
+            }
+        }
         self.diff.with_id.retain(|&index, (before, afters)| {
             let count = afters.len();
             afters.retain(|path| !in_gone(path));
@@ -161,6 +166,8 @@ impl Koil {
             }
             !taken
         });
+        self.diff.stay(&not_moved);
+        self.diff.tidy();
         stay
     }
 }

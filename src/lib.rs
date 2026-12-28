@@ -70,6 +70,37 @@ pub use sync::{Conflict, ConflictKind, Edit, Synced, Watched};
 #[serde(transparent)]
 pub struct Id(pub u64);
 
+impl Id {
+    /// What a [`Id::moving`] ID has more than the one it is made of: more than there can be
+    /// paths, and less than JSON's numbers can be told apart from
+    const MOVING: u64 = 1 << 52;
+
+    /// This ID to move its file with: written in the listing of another dir, it copies the file
+    /// there, as nothing says that it is gone from its own dir, and this one moves it there
+    /// The file is only gone from where it was while an entry has this ID: once none has, it
+    /// stays there, where an entry that user cut in its own dir's listing is deleted. So a
+    /// frontend gives it to what it moves from somewhere no listing shows it deleted (a file cut
+    /// in a file manager), which user does not expect to be deleted by taking its entry back
+    /// It is the same file's in every other way ([`Koil::path_of`] and the rest take it too),
+    /// and [`Koil::listing`] gives it again until it is applied
+    pub fn moving(self) -> Id {
+        Id(self.0 | Id::MOVING)
+    }
+
+    /// Whether it is one that [`Id::moving`] gave
+    pub fn is_moving(self) -> bool {
+        self.0 & Id::MOVING != 0 && self.0 < Id::MOVING << 1
+    }
+
+    /// The ID that [`Id::moving`] was made of, or this one if it is not one
+    pub fn plain(self) -> Id {
+        match self.is_moving() {
+            true => Id(self.0 & !Id::MOVING),
+            false => self,
+        }
+    }
+}
+
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
@@ -80,6 +111,8 @@ impl fmt::Display for Id {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     /// The path this entry was before, `None` if it is new and should be created
+    /// One of another dir copies it here, but moves it if it is a [`Id::moving`] one, or if the
+    /// entry it had there was deleted
     pub id: Option<Id>,
     /// Path relative to the open dir
     /// [`Koil::listing`] only gives plain names, but [`Koil::update`] also takes nested paths
@@ -758,7 +791,10 @@ impl Koil {
         // a drive is a dir, even with no disk in it
         let is_dir = |index: usize| is_drive_root(&self.ids[index]) || self.is_dir_at(index);
         let entry = |index: usize, path: &Path| Entry {
-            id: Some(to_id(index)),
+            id: Some(match self.diff.is_moving_to(index, path) {
+                true => to_id(index).moving(),
+                false => to_id(index),
+            }),
             name: self.name(path),
             is_dir: is_dir(index),
         };
@@ -1438,7 +1474,8 @@ impl Koil {
     /// it opened: a frontend writes it in a listing to copy there what no listing showed, like
     /// what it unpacked from an archive
     /// What is at the path must be there by the time [`Koil::update`] reads it, which copies
-    /// it, and leaves it where it is, as it does an entry of another dir
+    /// it, and leaves it where it is, as it does an entry of another dir ([`Id::moving`] makes
+    /// one that moves it)
     pub fn ids_for(&mut self, paths: Vec<PathBuf>) -> Vec<Id> {
         self.indexes_of(paths).into_iter().map(to_id).collect()
     }
@@ -1552,18 +1589,12 @@ impl Koil {
     /// Make `diff` koil's, each ID's change under the ID of the path it is at now: an apply
     /// moved it there (see [`Koil::run_keeping`]), and a path koil knows is always its own ID
     fn rekey(&mut self, diff: Diff) {
-        let (moved, at): (Vec<_>, Vec<_>) = (diff.with_id.into_iter())
-            .partition(|(index, (before, _))| self.ids.get(*index) != Some(before));
-        let befores = moved
-            .iter()
-            .map(|(_, (before, _))| before.clone())
-            .collect();
-        let indexes = self.indexes_of(befores);
-        let moved = (indexes.into_iter().zip(moved)).map(|(index, (_, change))| (index, change));
-        self.diff = Diff {
-            with_id: at.into_iter().chain(moved).collect(),
-            without_id: diff.without_id,
-        };
+        let (moved, befores): (Vec<usize>, Vec<PathBuf>) = (diff.with_id.iter())
+            .filter(|(index, (before, _))| self.ids.get(**index) != Some(before))
+            .map(|(&index, (before, _))| (index, before.clone()))
+            .unzip();
+        let now: HashMap<usize, usize> = moved.into_iter().zip(self.indexes_of(befores)).collect();
+        self.diff = diff.rekeyed(|index| now.get(&index).copied().unwrap_or(index));
     }
 
     fn run_actions(&mut self, actions: &[Action]) -> Result<Report, KoilError> {
@@ -2109,7 +2140,8 @@ impl Koil {
     }
 
     fn index_of(&self, id: Id) -> Option<usize> {
-        usize::try_from(id.0).ok().filter(|&i| i < self.ids.len())
+        let index = usize::try_from(id.plain().0).ok()?;
+        (index < self.ids.len()).then_some(index)
     }
 
     /// Whether `entries` are just what the listing had when it was read, and nothing is pending
@@ -2342,14 +2374,36 @@ impl Koil {
                 // would have changed it already)
                 self.diff.push_after(index, self.ids[index].to_path_buf());
             }
+            // user deleted it where it was, so it is gone from there whether or not this moves it,
+            // and stays deleted once its entry here is
+            let is_cut = !self.current_listing.contains(&index) && self.diff.is_taken_away(index);
 
             // Add what we see to `diff`
+            let mut moved_to = Vec::new();
             for (i, path) in names {
                 let path = full(&path, Some(index), false);
                 self.diff.push_after(index, path.clone());
+                if entries[i].id.is_some_and(Id::is_moving) && path != self.ids[index] && !is_cut {
+                    moved_to.push(path.clone());
+                }
                 written.push((i, path, Some(index)));
             }
+            for path in moved_to {
+                self.diff.move_to(index, path);
+            }
         }
+
+        // what no entry moves here anymore is still in this listing, and not deleted, and so is
+        // what waited for its place
+        let back: Vec<usize> = (self.current_listing.iter().copied())
+            .filter(|&index| old.is_moving(index) && self.diff.moving(index).next().is_none())
+            .filter(|&index| {
+                let mut to = old.moving(index).peekable();
+                to.peek().is_none() || to.any(|p| view.contains(p, self.is_dir_at(index)))
+            })
+            .collect();
+        self.diff.stay(&back);
+        self.diff.tidy();
 
         let changed = written.iter().filter_map(|(_, _, index)| *index);
         (self.diff).renamed_last(changed.collect::<BTreeSet<_>>(), &was_renamed);

@@ -22,6 +22,12 @@ pub struct Diff {
     /// A new path without ID, true if it is a directory
     #[serde(with = "without_id")]
     pub without_id: HashMap<PathBuf, bool>,
+    /// The paths that an ID has after as it was written there to move it (see
+    /// [`crate::Id::moving`]), so it is not at the path it had, and is again once none of them
+    /// is left; or none, while something else is put there, which it waits for (see
+    /// [`Diff::stay`])
+    #[serde(default, with = "moving")]
+    pub moving: HashMap<usize, BTreeSet<PathBuf>>,
 }
 
 /// [`Diff::with_id`], with its paths as [`crate::serde_path`] keeps them
@@ -48,6 +54,32 @@ mod with_id {
             (index, (before.into(), afters))
         });
         Ok(paths.collect())
+    }
+}
+
+/// [`Diff::moving`], with its paths as [`crate::serde_path`] keeps them
+mod moving {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        moving: &HashMap<usize, BTreeSet<PathBuf>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let kept = moving.iter().map(|(index, paths)| {
+            let paths: Vec<Repr> = paths.iter().map(|p| Repr::from(p.as_path())).collect();
+            (index, paths)
+        });
+        serializer.collect_map(kept)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<usize, BTreeSet<PathBuf>>, D::Error> {
+        let kept = HashMap::<usize, Vec<Repr>>::deserialize(deserializer)?;
+        Ok(kept
+            .into_iter()
+            .map(|(index, paths)| (index, paths.into_iter().map(PathBuf::from).collect()))
+            .collect())
     }
 }
 
@@ -92,10 +124,137 @@ impl Diff {
         }
     }
 
+    /// Move this index to `after`, one of the paths it has after, rather than copy it there: it
+    /// is not at the path it had before, for as long as `after` is one of them (see
+    /// [`Diff::moving`])
+    pub fn move_to(&mut self, index: usize, after: PathBuf) {
+        if let Some((before, afters)) = self.with_id.get_mut(&index) {
+            afters.retain(|p| p != before);
+            self.moving.entry(index).or_default().insert(after);
+        }
+    }
+
+    /// Whether `path` is one that the ID at `index` was written at to move it there
+    pub fn is_moving_to(&self, index: usize, path: &Path) -> bool {
+        self.moving.get(&index).is_some_and(|to| to.contains(path))
+    }
+
+    /// Whether the ID at `index` was written anywhere to move it there, also if it is not
+    /// anymore, and waits for its place (see [`Diff::stay`])
+    pub fn is_moving(&self, index: usize) -> bool {
+        self.moving.contains_key(&index)
+    }
+
+    /// The paths that the ID at `index` was written at to move it there, none if it was not
+    pub fn moving(&self, index: usize) -> impl Iterator<Item = &PathBuf> {
+        self.moving.get(&index).into_iter().flatten()
+    }
+
+    /// Whether the ID at `index` is gone from the path it had for another reason than that it
+    /// was written somewhere to move it: its entry was deleted there
+    pub fn is_taken_away(&self, index: usize) -> bool {
+        (self.with_id.get(&index)).is_some_and(|(before, afters)| !afters.contains(before))
+            && !self.is_moving(index)
+    }
+
+    /// Have each ID in `indexes` at the path it had, as no path it was moved to is left (see
+    /// [`Diff::moving`]), but where something else is put there (or, for a file, in a dir made
+    /// there), which takes its place: it is deleted then, for as long as that is there
+    pub fn stay(&mut self, indexes: &[usize]) {
+        if indexes.is_empty() {
+            return;
+        }
+        let spelling = Spelling::default();
+        let afters = self.with_id.values().flat_map(|(_, afters)| afters);
+        // once, as thousands can be moved at once
+        let put: HashSet<PathBuf> = (self.without_id.keys().chain(afters))
+            .map(|path| spelling.key(path).into_owned())
+            .collect();
+        let mut around: HashSet<&Path> = HashSet::new();
+        for path in &put {
+            for dir in path.ancestors().skip(1) {
+                // if it was added already, so were the dirs it is in
+                if !around.insert(dir) {
+                    break;
+                }
+            }
+        }
+        for index in indexes {
+            self.moving.remove(index);
+            let Some(change) = self.with_id.get_mut(index) else {
+                continue;
+            };
+            let (before, afters) = change;
+            if !afters.contains(before) {
+                let key = spelling.key(before);
+                let is_put_in = || around.contains(key.as_ref()) && !disk::is_dir(before);
+                if put.contains(key.as_ref()) || is_put_in() {
+                    self.moving.insert(*index, BTreeSet::new());
+                    continue;
+                }
+                afters.push(before.clone());
+            }
+            if unchanged(change) {
+                self.with_id.remove(index);
+            }
+        }
+    }
+
+    /// Take the change of `index` back
+    pub fn forget(&mut self, index: usize) {
+        self.with_id.remove(&index);
+        self.moving.remove(&index);
+    }
+
+    /// Have each ID in [`Diff::moving`] only at paths it still has after, and none that is at
+    /// the path it had: it was moved there already, or was put back there
+    pub fn tidy(&mut self) {
+        let with_id = &self.with_id;
+        self.moving.retain(|index, paths| {
+            let Some((before, afters)) = with_id.get(index) else {
+                return false;
+            };
+            let waits = paths.is_empty();
+            paths.retain(|path| afters.contains(path));
+            (waits || !paths.is_empty()) && !afters.contains(before)
+        });
+    }
+
+    /// Have every path of this diff be what `follow` makes of it
+    pub fn each_path(&mut self, follow: impl Fn(&mut PathBuf)) {
+        for (before, afters) in self.with_id.values_mut() {
+            follow(before);
+            afters.iter_mut().for_each(&follow);
+        }
+        let followed = |mut path: PathBuf| {
+            follow(&mut path);
+            path
+        };
+        self.without_id = (std::mem::take(&mut self.without_id).into_iter())
+            .map(|(path, is_dir)| (followed(path), is_dir))
+            .collect();
+        for paths in self.moving.values_mut() {
+            *paths = std::mem::take(paths).into_iter().map(followed).collect();
+        }
+    }
+
+    /// This diff with the change of each ID under the index that `index` gives for it
+    pub fn rekeyed(self, index: impl Fn(usize) -> usize) -> Diff {
+        fn rekey<T>(map: HashMap<usize, T>, index: impl Fn(usize) -> usize) -> HashMap<usize, T> {
+            map.into_iter().map(|(i, what)| (index(i), what)).collect()
+        }
+        Diff {
+            with_id: rekey(self.with_id, &index),
+            without_id: self.without_id,
+            moving: rekey(self.moving, &index),
+        }
+    }
+
     /// Has the path that each ID in `indexes` is renamed to last, if it has several and does not
     /// stay, as [`Diff::actions`] and the rest take the last one for it, and the others for
     /// copies: the path that is the one it had in another case, on a filesystem that ignores
-    /// it, as nothing can be copied there; else the one in `was`, which it was renamed to
+    /// it, as nothing can be copied there; else one that it was written at to move it there, if
+    /// there is any (see [`Diff::moving`]); and of those the one in `was`, which it was renamed to
     /// before, or it would change with each update that lists its paths in another order
     /// (what changes inside a dir goes with the rename, not the copies)
     pub fn renamed_last(
@@ -110,14 +269,17 @@ impl Diff {
             if afters.len() < 2 || afters.contains(before) {
                 continue;
             }
+            let moving = self.moving.get(&index).filter(|to| !to.is_empty());
             let itself = afters
                 .iter()
                 .position(|a| on_disk(a) && same_entry(before, a).unwrap_or(false));
-            let was = || {
-                let was = was.get(&index)?;
-                afters.iter().position(|a| a == was)
+            let picked = || {
+                let can = |a: &PathBuf| moving.is_none_or(|to| to.contains(a));
+                let was = was.get(&index).filter(|was| can(was));
+                was.and_then(|was| afters.iter().position(|a| a == was))
+                    .or_else(|| moving.and_then(|_| afters.iter().rposition(can)))
             };
-            if let Some(i) = itself.or_else(was) {
+            if let Some(i) = itself.or_else(picked) {
                 let to = afters.remove(i);
                 afters.push(to);
             }
@@ -171,6 +333,7 @@ impl Diff {
             }
         }
         self.with_id.retain(|_, change| !unchanged(change));
+        self.tidy();
     }
 
     /// What is left of this diff once `steps` ran, what [`planner::plan_actions`] made of some
@@ -209,6 +372,7 @@ impl Diff {
             }
         }
         self.with_id.retain(|_, change| !unchanged(change));
+        self.tidy();
     }
 
     /// What is left of this diff once the undo `steps` ran, in the order they ran (see
@@ -230,6 +394,7 @@ impl Diff {
             }
         }
         self.with_id.retain(|_, change| !unchanged(change));
+        self.tidy();
     }
 
     /// Takes `after` out of the paths the ID at `index` has after, and says whether it was one
@@ -299,6 +464,11 @@ impl Diff {
                     let afters = self.with_id.get_mut(&index).map(|(_, afters)| afters);
                     for after in afters.into_iter().flatten().filter(|p| **p == at) {
                         *after = new.clone();
+                    }
+                    if let Some(paths) = self.moving.get_mut(&index)
+                        && paths.remove(&at)
+                    {
+                        paths.insert(new.clone());
                     }
                 }
                 At::New => {

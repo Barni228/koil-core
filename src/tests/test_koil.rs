@@ -71,6 +71,7 @@ fn diff<const A: usize, const B: usize>(
                 (test_path(name.to_str().unwrap()), is_dir)
             })
             .collect(),
+        ..Diff::default()
     }
 }
 

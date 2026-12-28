@@ -68,6 +68,7 @@ mod test_disk;
 mod test_elsewhere;
 mod test_find;
 mod test_koil;
+mod test_moving;
 mod test_names;
 mod test_planner;
 mod test_progress;
