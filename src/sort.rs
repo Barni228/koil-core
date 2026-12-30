@@ -228,6 +228,25 @@ impl Metadata {
     }
 }
 
+/// Whether the entries of `dir` are in a cloud still, see [`entries_elsewhere`]
+pub(crate) fn is_in_cloud(dir: &Path) -> bool {
+    #[cfg(test)]
+    if IN_CLOUD.lock().unwrap().iter().any(|d| d == dir) {
+        return true;
+    }
+    fs::metadata(real(dir)).is_ok_and(|meta| entries_elsewhere(&meta))
+}
+
+/// The dirs the tests pretend are in a cloud (see [`pretend_in_cloud`])
+#[cfg(test)]
+static IN_CLOUD: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Have [`is_in_cloud`] say that `dir` is, which only the system can make one, for the tests
+#[cfg(test)]
+pub(crate) fn pretend_in_cloud(dir: &Path) {
+    IN_CLOUD.lock().unwrap().push(dir.to_path_buf());
+}
+
 /// Whether the entries of the dir that `meta` is of are in a cloud still, so that reading it
 /// downloads them
 fn entries_elsewhere(meta: &fs::Metadata) -> bool {

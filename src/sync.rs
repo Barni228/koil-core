@@ -4,6 +4,7 @@ use crate::apply::Undo;
 use crate::diff::Diff;
 use crate::disk;
 use crate::pattern::{LeftOut, Prune, View};
+use crate::sort::is_in_cloud;
 use crate::{
     Entry, Id, Koil, Metadata, Settings, SortBy, Warning, on_disk, rebase, to_id, with_slashes,
 };
@@ -874,7 +875,7 @@ const NEAR_DIRS: usize = 256;
 /// (moved up)
 fn near(dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![dir.to_path_buf()];
-    if let Ok(items) = fs::read_dir(disk::real(dir)) {
+    if let Some(items) = read_here(dir) {
         let inside = (items.flatten())
             .filter(|item| item.file_type().is_ok_and(|t| t.is_dir()))
             .map(|item| dir.join(item.file_name()))
@@ -900,16 +901,25 @@ fn keys_in(dir: &Path, known: &HashSet<&Path>) -> HashMap<FileKey, PathBuf> {
         .collect()
 }
 
-/// Each path in `dir` (not inside its dirs), with its key; none if it can not be read
+/// What is in `dir`, to look there for what is gone; `None` if it can not be read, or if it is in a
+/// cloud still, as reading it would download what it has, only as something near it is gone
+fn read_here(dir: &Path) -> Option<fs::ReadDir> {
+    match is_in_cloud(dir) {
+        true => None,
+        false => fs::read_dir(disk::real(dir)).ok(),
+    }
+}
+
+/// Each path in `dir` (not inside its dirs), with its key; none if it is not read (see
+/// [`read_here`])
 fn read_keys(dir: &Path) -> impl Iterator<Item = (FileKey, PathBuf)> {
+    let items = read_here(dir);
     #[cfg(windows)]
-    let numbers = crate::numbers::numbers_in(dir);
-    let items = fs::read_dir(disk::real(dir))
-        .into_iter()
-        .flatten()
-        .flatten();
+    let numbers = (items.as_ref())
+        .map(|_| crate::numbers::numbers_in(dir))
+        .unwrap_or_default();
     let dir = dir.to_path_buf();
-    items.filter_map(move |item| {
+    (items.into_iter().flatten().flatten()).filter_map(move |item| {
         let key = FileKey::of(&item.metadata().ok()?)?;
         #[cfg(windows)]
         let key = key.numbered(numbers.get(&item.file_name()).copied());

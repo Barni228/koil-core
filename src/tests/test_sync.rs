@@ -399,6 +399,25 @@ fn test_sync_moved_out() {
     );
 }
 
+/// What is gone is not looked for in a dir that is in a cloud still, which reading would download
+#[test]
+fn test_sync_moved_into_cloud() {
+    let (_tmp, root) = setup();
+    let mut koil = open(&root);
+    let (a, b) = (keep(&koil, "a"), keep(&koil, "b"));
+    mkdir(&root.join("here"));
+    crate::sort::pretend_in_cloud(&root.join("d"));
+    fs::rename(root.join("a"), root.join("d/a")).unwrap();
+    fs::rename(root.join("b"), root.join("here/b")).unwrap();
+    koil.sync(&listing(&koil)).unwrap();
+    assert_eq!(Some(root.join("a").as_path()), koil.path_of(a.id.unwrap()));
+    // the others are looked in as ever
+    assert_eq!(
+        Some(root.join("here/b").as_path()),
+        koil.path_of(b.id.unwrap())
+    );
+}
+
 #[test]
 fn test_sync_moved_out_but_renamed() {
     let (_tmp, root) = setup();
