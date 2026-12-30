@@ -2678,7 +2678,7 @@ fn test_pattern_without_its_base() {
         let changes = koil.changes();
         assert_eq!(2, changes.len());
         for base in ["new", "dir"] {
-            koil.open(temp.path().join(base).join(pattern)).unwrap();
+            koil.open(inside(&temp.path().join(base), pattern)).unwrap();
             let entries = koil.listing();
             let names: Vec<&Path> = entries.iter().map(|e| e.name.as_path()).collect();
             assert!(
