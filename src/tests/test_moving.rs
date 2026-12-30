@@ -240,6 +240,40 @@ fn test_place_taken() {
     assert_eq!(vec!["delete from/x"], pending(&koil, &temp));
 }
 
+/// It stays in a dir that is moved, where something else was put since: as with its own path, that
+/// takes its place
+#[test]
+fn test_place_taken_in_a_moved_dir() {
+    let (temp, mut koil, [x, y, _]) = setup();
+    let from = koil.ids_for(vec![koil.current_dir().parent().unwrap().join("from")])[0];
+    koil.update(&[with_id(y.moving(), "y")]).unwrap();
+    koil.open(temp.path().join("other")).unwrap();
+    // where `y` would be, if it was not moved
+    koil.update(&[
+        with_id(from.moving(), "from/"),
+        with_id(x.moving(), "from/y"),
+    ])
+    .unwrap();
+    koil.open(temp.path().join("to")).unwrap();
+    koil.update(&[]).unwrap();
+    assert_eq!(
+        vec![
+            "delete from/y",
+            "move from -> other/from",
+            "move from/x -> other/from/y"
+        ],
+        pending(&koil, &temp)
+    );
+    let before = fs::read_to_string(temp.path().join("from/x")).unwrap();
+    koil.apply().unwrap();
+    let moved = temp.path().join("other/from/y");
+    assert_eq!(before, fs::read_to_string(&moved).unwrap());
+    koil.undo().unwrap();
+    for file in ["from/x", "from/y", "from/dir/z"] {
+        assert_eq!(file, fs::read_to_string(temp.path().join(file)).unwrap());
+    }
+}
+
 /// Moved in a new dir, whose entry is deleted then, it stays, also if it is copied elsewhere
 #[test]
 fn test_moved_in_a_dir_not_made() {

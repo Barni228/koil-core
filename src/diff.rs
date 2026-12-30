@@ -159,7 +159,8 @@ impl Diff {
 
     /// Have each ID in `indexes` at the path it had, as no path it was moved to is left (see
     /// [`Diff::moving`]), but where something else is put there (or, for a file, in a dir made
-    /// there), which takes its place: it is deleted then, for as long as that is there
+    /// there), or where a dir it is in takes it, which takes its place: it is deleted then, for as
+    /// long as that is there
     pub fn stay(&mut self, indexes: &[usize]) {
         if indexes.is_empty() {
             return;
@@ -179,6 +180,18 @@ impl Diff {
                 }
             }
         }
+        // where the dirs they are in take them, those of them that are renamed
+        let outcome = self.outcome();
+        let taken_along: HashSet<usize> = (indexes.iter().copied())
+            .filter(|index| {
+                self.with_id.get(index).is_some_and(|(before, _)| {
+                    let way = outcome.way(before);
+                    way.deleted.is_none()
+                        && way.to != *before
+                        && put.contains(spelling.key(&way.to).as_ref())
+                })
+            })
+            .collect();
         for index in indexes {
             self.moving.remove(index);
             let Some(change) = self.with_id.get_mut(index) else {
@@ -188,7 +201,7 @@ impl Diff {
             if !afters.contains(before) {
                 let key = spelling.key(before);
                 let is_put_in = || around.contains(key.as_ref()) && !disk::is_dir(before);
-                if put.contains(key.as_ref()) || is_put_in() {
+                if put.contains(key.as_ref()) || is_put_in() || taken_along.contains(index) {
                     self.moving.insert(*index, BTreeSet::new());
                     continue;
                 }
