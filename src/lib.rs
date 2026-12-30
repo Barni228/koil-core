@@ -2545,12 +2545,17 @@ impl Koil {
             // what was there already is shown, though the dir was deleted since in the listing
             // it is in: as an error, no key would leave this one; also once it was taken out,
             // as user's undo brings it back
-            let written_before = [&old, &self.taken_out].iter().any(|diff| match index {
-                Some(index) => (diff.with_id.get(&index)).is_some_and(|c| c.1.contains(&path)),
-                None => diff.without_id.contains_key(&path),
-            });
+            let written_before = || {
+                [&old, &self.taken_out].iter().any(|diff| match index {
+                    Some(index) => (diff.with_id.get(&index)).is_some_and(|c| c.1.contains(&path)),
+                    // also a dir that is only there for what goes in it
+                    None => {
+                        diff.without_id.contains_key(&path) || is_dir && diff.creates_dir(&path)
+                    }
+                })
+            };
             if let Some(dir) = way.deleted
-                && !written_before
+                && !written_before()
             {
                 let dir = self.relative(dir).unwrap_or_else(|| with_slashes(dir));
                 error(EntryErrorKind::IntoDeleted(dir));

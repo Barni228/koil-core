@@ -1611,19 +1611,22 @@ fn test_deleted_dir_with_changes() {
         with_id(a, "a2"),
         with_id(b, "b2"),
         without_id("new"),
+        without_id("sub/deep"),
     ];
     koil.update(&changed).unwrap();
     koil.open("..").unwrap();
     koil.update(&[]).unwrap();
     koil.open("d").unwrap();
     let mut listing = koil.listing();
-    assert_eq!(4, listing.len());
+    // with `sub/`, for what goes in it
+    assert_eq!(5, listing.len());
+    assert!(listing.contains(&without_id("sub/")));
     koil.update(&listing).unwrap();
     assert_eq!(listing, koil.listing());
     listing.push(without_id("c"));
     assert_eq!(
         vec![(
-            4,
+            5,
             EntryErrorKind::IntoDeleted(with_slashes(koil.current_dir()))
         )],
         errors(koil.update(&listing).map(|_| koil.clone()))
