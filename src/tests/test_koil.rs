@@ -2590,6 +2590,29 @@ fn test_glob_in_new_dir() {
     assert_eq!(vec![without_id("A")], koil.listing());
 }
 
+/// What is on disk in the open dir, whatever user did to its entries, as it was last read
+#[test]
+fn test_listed() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut koil = Koil::default();
+    for name in ["a", "b"] {
+        fs::write(temp.path().join(name), "").unwrap();
+    }
+    koil.open(temp.path()).unwrap();
+    let (a, b) = (id(&koil, "a"), id(&koil, "b"));
+    let listed = |koil: &Koil| koil.listed().collect::<HashSet<Id>>();
+    assert_eq!(HashSet::from([a, b]), listed(&koil));
+    koil.update(&[with_id(b, "b2"), without_id("new")]).unwrap();
+    assert_eq!(HashSet::from([a, b]), listed(&koil));
+    assert!(koil.listed().all(|id| koil.is_listed(id)));
+
+    fs::remove_file(temp.path().join("b")).unwrap();
+    fs::write(temp.path().join("c"), "").unwrap();
+    assert_eq!(HashSet::from([a, b]), listed(&koil));
+    koil.refresh().unwrap();
+    assert_eq!(HashSet::from([a, id(&koil, "c")]), listed(&koil));
+}
+
 /// The base dir is not in the listing of a pattern, also when it is new, or changed in the one it is
 /// in
 #[test]

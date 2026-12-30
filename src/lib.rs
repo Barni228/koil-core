@@ -1544,6 +1544,15 @@ impl Koil {
         (self.index_of(id)).is_some_and(|index| self.current_listing.contains(&index))
     }
 
+    /// The ID of each path that is in the open dir (or matches its pattern), as koil last read it
+    /// (see [`Koil::is_listed`]), in no order.
+    ///
+    /// A frontend that has more texts of the listing than the one shown (user's undo) can tell
+    /// with it what came or went on disk between two reads, which none of them says.
+    pub fn listed(&self) -> impl Iterator<Item = Id> + '_ {
+        self.current_listing.iter().map(|&index| to_id(index))
+    }
+
     /// The ID of `path`, `None` if koil has not seen it in any dir it opened
     pub fn id_of(&self, path: &Path) -> Option<Id> {
         self.ids.iter().position(|p| p == path).map(to_id)
