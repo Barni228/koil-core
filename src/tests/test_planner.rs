@@ -1353,6 +1353,19 @@ fn test_needs_independent() {
 }
 
 #[test]
+fn test_needs_what_a_renamed_dir_has() {
+    // the old `x` goes along to `B`, unless it moves out first
+    let needs = needs(&[
+        rename("A", "B"),
+        rename("A/x", "C"),
+        add("B/x"),
+        rename("A/y", "B/z"),
+        copy("D", "B/y"),
+    ]);
+    assert_eq!(needs, [vec![], vec![], vec![0, 1], vec![0], vec![0, 3]]);
+}
+
+#[test]
 fn test_needs_dir_taken_again() {
     // `P/new` goes into the old `P`, before it is renamed, so it does not need `R -> P`
     let needs = needs(&[rename("P", "Q"), rename("R", "P"), add("P/new")]);

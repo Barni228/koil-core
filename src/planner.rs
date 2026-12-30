@@ -217,8 +217,9 @@ pub fn order(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<Acti
 }
 
 /// For each of `actions`, the indexes of the others it can not run without: the one that
-/// removes the path it creates (which is taken until then), and the ones that create a new dir
-/// it creates something in, as [`plan_actions`] runs them first
+/// removes the path it creates (which is taken until then), also where that is in a dir that is
+/// renamed (`a` renamed to `b`, `a/x` deleted, and a new `b/x`), and the ones that create a new
+/// dir it creates something in, as [`plan_actions`] runs them first
 /// Only what each needs directly, so in a chain of renames, the first needs only the second
 /// A rename also needs a copy that would go into its own source without it: a dir renamed to `n`
 /// and copied to `n/x`, which is a copy of `n` into itself once it is renamed
@@ -243,8 +244,17 @@ pub fn needs(actions: &[Action], is_dir: impl Fn(&Path) -> bool) -> Vec<Vec<usiz
             let Some(path) = action.creates().map(key) else {
                 return Vec::new();
             };
-            let in_dirs = path.ancestors().skip(1).filter_map(|dir| created.get(dir));
-            (removed.get(&path).into_iter().chain(in_dirs))
+            let in_dirs = || {
+                let dirs = path.ancestors().skip(1);
+                dirs.filter_map(|dir| Some((dir, created.get(dir)?)))
+            };
+            // what is there in the dir it goes in, which is renamed, has to go first
+            let brought = in_dirs().next().and_then(|(dir, &j)| match &actions[j] {
+                Action::Rename(from, _) => removed.get(&rebase(&path, dir, &key(from))?),
+                _ => None,
+            });
+            (removed.get(&path).into_iter().chain(brought))
+                .chain(in_dirs().map(|(_, j)| j))
                 .copied()
                 .filter(|&j| j != i)
                 .collect()
