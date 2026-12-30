@@ -969,6 +969,21 @@ fn test_web_trash() {
     );
 }
 
+/// When an item was trashed, as its info file says it: in UTC, also on a leap day, around the end
+/// of a year, and in a century's year, which is a leap year only every 400 years
+#[test]
+fn test_web_trash_date() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let date = |seconds| crate::trash::home::date(UNIX_EPOCH + Duration::from_secs(seconds));
+    assert_eq!("1970-01-01T00:00:00", date(0));
+    assert_eq!("1999-12-31T23:59:59", date(946_684_799));
+    assert_eq!("2000-02-29T00:00:00", date(951_782_400));
+    assert_eq!("2000-03-01T00:00:00", date(951_868_800));
+    assert_eq!("2024-12-31T12:34:56", date(1_735_648_496));
+    assert_eq!("2100-02-28T23:59:59", date(4_107_542_399));
+    assert_eq!("2100-03-01T00:00:00", date(4_107_542_400));
+}
+
 /// An item trashed with the name of one in the trash gets the next name free, and comes back
 /// never over what is there, making the dirs it goes in
 #[test]

@@ -538,11 +538,11 @@ pub(crate) mod home {
     use std::fmt::Write as _;
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use std::{env, fs, io};
 
-    /// When the item was trashed, as its info file's `DeletionDate` says (local time, to the
-    /// second; the web has no time zones, so UTC there): an item trashed at the same path
-    /// after the trash was emptied has another
+    /// When the item was trashed, as its info file's `DeletionDate` says (see [`date`]): an
+    /// item trashed at the same path after the trash was emptied has another
     pub(crate) type Stamp = String;
 
     /// The home trash: `$XDG_DATA_HOME/Trash`, else `$HOME/.local/share/Trash`
@@ -571,7 +571,7 @@ pub(crate) mod home {
         }
         fs::create_dir_all(&files)?;
         fs::create_dir_all(dir.join("info"))?;
-        let date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let date = date(SystemTime::now());
         let info = format!(
             "[Trash Info]\nPath={}\nDeletionDate={date}\n",
             uri_path(&path)
@@ -640,6 +640,33 @@ pub(crate) mod home {
         let mut name = id.file_name().unwrap_or_default().to_owned();
         name.push(".trashinfo");
         trash.join("info").join(name)
+    }
+
+    /// `time` as an info file's `DeletionDate` has it (`2026-12-29T19:24:55`), to the second
+    /// That is in local time, but the web has no time zones, so it is in UTC
+    pub fn date(time: SystemTime) -> String {
+        let seconds = (time.duration_since(UNIX_EPOCH)).map_or(0, |since| since.as_secs());
+        let (mut day, second) = (seconds / 86_400, seconds % 86_400);
+        let mut year = 1970;
+        let is_leap = |year: u64| {
+            year.is_multiple_of(4) && !year.is_multiple_of(100) || year.is_multiple_of(400)
+        };
+        while day >= 365 + u64::from(is_leap(year)) {
+            day -= 365 + u64::from(is_leap(year));
+            year += 1;
+        }
+        let february = 28 + u64::from(is_leap(year));
+        let mut month = 1;
+        for days in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
+            if day < days {
+                break;
+            }
+            day -= days;
+            month += 1;
+        }
+        let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
+        let day = day + 1;
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
     }
 
     /// `path` as an info file's `Path` has it: escaped as in a URI, every byte but an ASCII
