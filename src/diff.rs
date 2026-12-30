@@ -220,21 +220,27 @@ impl Diff {
         });
     }
 
-    /// Have every path of this diff be what `follow` makes of it
-    pub fn each_path(&mut self, follow: impl Fn(&mut PathBuf)) {
-        for (before, afters) in self.with_id.values_mut() {
-            follow(before);
-            afters.iter_mut().for_each(&follow);
-        }
-        let followed = |mut path: PathBuf| {
-            follow(&mut path);
-            path
+    /// Have every path of this diff that is `from`, or inside it, follow what was there to `to`,
+    /// but not where something else is put at `from` itself: it goes there, not where what was
+    /// there went
+    pub fn repoint(&mut self, from: &Path, to: &Path) {
+        let followed = |path: PathBuf, stays: bool| match rebase(&path, from, to) {
+            Some(new) if !stays || path != from => new,
+            _ => path,
         };
         self.without_id = (std::mem::take(&mut self.without_id).into_iter())
-            .map(|(path, is_dir)| (followed(path), is_dir))
+            .map(|(path, is_dir)| (followed(path, true), is_dir))
             .collect();
-        for paths in self.moving.values_mut() {
-            *paths = std::mem::take(paths).into_iter().map(followed).collect();
+        for (index, (before, afters)) in &mut self.with_id {
+            let is_other = before != from;
+            for path in std::iter::once(before).chain(afters) {
+                *path = followed(std::mem::take(path), is_other);
+            }
+            if let Some(paths) = self.moving.get_mut(index) {
+                *paths = (std::mem::take(paths).into_iter())
+                    .map(|path| followed(path, is_other))
+                    .collect();
+            }
         }
     }
 

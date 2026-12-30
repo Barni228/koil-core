@@ -831,17 +831,38 @@ impl Koil {
             follow(dir);
         }
         for diff in self.diffs_mut() {
-            diff.each_path(follow);
+            diff.repoint(from, to);
         }
         let undoes =
             |step: &Undo| matches!(step, Undo::Rename(at, back) if at == to && back == from);
         let by = (self.undo.iter()).rposition(|applied| applied.steps.iter().any(undoes));
-        let after = &mut self.undo[by.map_or(0, |i| i + 1)..];
-        for applied in after.iter_mut() {
+        // as undo runs them, until one takes what was renamed away from `from`, or puts something
+        // else there: for those after it, that is what is there
+        let mut is_there = true;
+        for applied in self.undo[by.map_or(0, |i| i + 1)..].iter_mut().rev() {
             follow(&mut applied.dir);
+            for step in &mut applied.steps {
+                if !is_there {
+                    break;
+                }
+                is_there = step.paths_mut().iter().all(|path| *path != from);
+                let puts = match step {
+                    Undo::Trash(path) => {
+                        follow(path);
+                        continue;
+                    }
+                    Undo::Rename(at, back) => {
+                        follow(at);
+                        back
+                    }
+                    Undo::Restore(trashed) => &mut trashed.original,
+                    Undo::Lost(path) => path,
+                };
+                if puts != from {
+                    follow(puts);
+                }
+            }
         }
-        let steps = after.iter_mut().flat_map(|applied| &mut applied.steps);
-        steps.flat_map(Undo::paths_mut).for_each(follow);
     }
 
     /// Resolve a [`ConflictKind::Renamed`]: it stays where it is on disk (`to`), and the rest

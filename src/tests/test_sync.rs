@@ -681,6 +681,45 @@ fn test_sync_follows_applied() {
     assert_eq!(steps, koil.history()[0].steps);
 }
 
+/// What was put where something else was, which is renamed on disk, does not go where that went
+#[test]
+fn test_sync_renamed_where_something_else_goes() {
+    let (_tmp, root) = setup();
+    let mut koil = open(&root);
+    // `b` goes where `a` was, and `d` is a new file, both kept by an update of another listing
+    let entries = [with_id(id(&koil, "b"), "a"), without_id("d")];
+    koil.update(&entries).unwrap();
+    koil.open("..").unwrap();
+    fs::rename(root.join("a"), root.join("y")).unwrap();
+    fs::rename(root.join("d"), root.join("z")).unwrap();
+    koil.sync(&koil.listing()).unwrap();
+    let actions: Vec<Action> = koil.changes().into_iter().map(|c| c.action).collect();
+    assert!(actions.contains(&Action::Rename(root.join("b"), root.join("a"))));
+    assert!(actions.contains(&Action::CreateFile(root.join("d"))));
+}
+
+/// Nor does what undo puts back there
+#[test]
+fn test_sync_renamed_where_undo_puts_something() {
+    let (_tmp, root) = setup();
+    let mut koil = open(&root);
+    let entries = [
+        keep(&koil, "d/"),
+        keep(&koil, "a"),
+        with_id(id(&koil, "b"), "c"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    write(&root.join("b"), "another");
+    koil.sync(&koil.listing()).unwrap();
+    fs::rename(root.join("b"), root.join("z")).unwrap();
+    koil.sync(&koil.listing()).unwrap();
+    assert_eq!(Some(root.join("z").as_path()), koil.path_of(id(&koil, "z")));
+    koil.undo().unwrap();
+    assert_eq!("b", fs::read_to_string(root.join("b")).unwrap());
+    assert_eq!("another", fs::read_to_string(root.join("z")).unwrap());
+}
+
 /// What another koil applied, whose history this one has, is no rename by something else: the
 /// applies before it are undone after it is
 #[test]
