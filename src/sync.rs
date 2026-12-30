@@ -150,6 +150,7 @@ pub(crate) fn number(walked: &mut crate::pattern::Walked, stopped: impl Fn() -> 
 
 /// What [`Koil::sync`] found changed on disk
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Synced {
     /// How to change the entries given to `sync`, so the listing shows what is on disk now,
     /// with what user changed in it kept
@@ -183,6 +184,7 @@ pub enum Edit {
 
 /// What changed on disk against what user changed in a listing, see [`Koil::sync`]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Conflict {
     pub kind: ConflictKind,
     /// The ID it is about
@@ -226,6 +228,7 @@ pub enum ConflictKind {
 /// What a frontend should watch on disk, to call [`Koil::sync`] when something there
 /// changes, see [`Koil::watched`]
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct Watched {
     /// Each dir to watch, and whether to watch what is inside its dirs too
     pub dirs: Vec<(PathBuf, bool)>,

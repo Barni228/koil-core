@@ -43,6 +43,7 @@ impl Default for Sort {
 /// What [`Sort`] sorts by, each in the order people usually want first
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SortBy {
     /// By name, from A to Z, as their bytes compare (so `B` before `a`, and `a10` before `a2`)
     #[default]
@@ -169,6 +170,7 @@ pub(crate) fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// What is on disk at an entry's path (of a link itself, for a link), which the listing can be
 /// sorted by (see [`Koil::metadata`])
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Metadata {
     /// Like [`Path::is_dir`], so a link to a dir is one, as the listing shows it
     pub is_dir: bool,

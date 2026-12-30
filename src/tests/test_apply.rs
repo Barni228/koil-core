@@ -2750,6 +2750,44 @@ fn test_undo_what_was_made_where_there_is_no_trash() {
     assert_eq!(before, snapshot(temp.path()));
 }
 
+/// If something in a dir that an undo deletes for good can not be deleted, it says that a part of
+/// the dir is gone, as an apply does
+#[cfg(unix)]
+#[test]
+fn test_undo_fails_halfway_where_there_is_no_trash() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = test_temp_dir();
+    let mut koil = temp_koil(&temp);
+    let root = koil.current_dir().to_path_buf();
+    let mut entries = koil.listing();
+    entries.push(with_id(id(&koil, "dir"), "copy"));
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    crate::trash::pretend_no_trash(&root);
+    let (copy, sub) = (root.join("copy"), root.join("copy/sub"));
+    let allow = |mode| fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    // root can anyway
+    if fs::write(sub.join("z"), "").is_ok() {
+        return;
+    }
+    let applied = koil.history().last().unwrap().clone();
+    let result = koil.undo_only(&[applied], std::slice::from_ref(&copy));
+    allow(0o755);
+    let Err(KoilError::UndoFailed { done, partly, .. }) = &result else {
+        panic!("{result:?}");
+    };
+    // whether `x` or `sub` comes first is up to the disk
+    let x_left = copy.join("x").exists();
+    assert_eq!((0, !x_left), (*done, *partly));
+    let said = result.unwrap_err().to_string();
+    assert_eq!(
+        !x_left,
+        said.ends_with(", but a part of it was permanently deleted")
+    );
+    assert_eq!(1, koil.history().len());
+}
+
 /// A new disk (an image, mounted out of Finder's sight), unmounted once dropped, with the dir it
 /// is mounted at
 #[cfg(target_os = "macos")]

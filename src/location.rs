@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// What a location given to [`Koil::open`] means, see [`Koil::read_location`]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Location {
     /// The dir to open, or the base dir of [`Location::pattern`], absolute.
     /// It does not have to exist, opening it then fails.
@@ -38,6 +39,7 @@ impl Location {
 
 /// What a location being written can go on as, see [`Koil::complete`]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Completion {
     /// The dir of the part being written (the location's last part, after its last `/`)
     pub dir: PathBuf,

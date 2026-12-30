@@ -109,6 +109,8 @@ pub enum KoilError {
         /// How many steps ran before this one, the rest can be undone again
         done: usize,
         total: usize,
+        /// Whether `step` was deleting a dir for good, and a part of that is gone
+        partly: bool,
         #[source]
         source: io::Error,
     },
@@ -169,13 +171,10 @@ impl KoilError {
                 partly,
                 ..
             } => {
-                let partly = match partly {
-                    true => ", but a part of it was permanently deleted",
-                    false => "",
-                };
                 format!(
-                    "Failed to {}, {done} of {total} changes were applied{partly}",
-                    action.message(show)
+                    "Failed to {}, {done} of {total} changes were applied{}",
+                    action.message(show),
+                    partly_message(*partly)
                 )
             }
             KoilError::ApplyStopped {
@@ -192,10 +191,15 @@ impl KoilError {
                 format!("Can't {}, {}", step.message(&show), blocked.message(&show))
             }
             KoilError::UndoFailed {
-                step, done, total, ..
+                step,
+                done,
+                total,
+                partly,
+                ..
             } => format!(
-                "Failed to {}, {done} of {total} changes were undone",
-                step.message(show)
+                "Failed to {}, {done} of {total} changes were undone{}",
+                step.message(show),
+                partly_message(*partly)
             ),
             KoilError::PendingChanges => "Some changes aren't applied yet, apply them or remove \
                                           them from the listing first"
@@ -216,6 +220,14 @@ impl KoilError {
             KoilError::HasHome(p) => format!("`{}` is your home folder, or has it in it", show(p)),
             KoilError::IsDisk(p) => format!("`{}` is a disk, not something on one", show(p)),
         }
+    }
+}
+
+/// What a failed apply or undo says too, if it deleted a part of a dir for good (`partly`)
+fn partly_message(partly: bool) -> &'static str {
+    match partly {
+        true => ", but a part of it was permanently deleted",
+        false => "",
     }
 }
 
@@ -361,6 +373,7 @@ pub enum OverLimit {
 /// Why [`Koil::update`](crate::Koil::update) rejected the entries, nothing was changed
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}", join_lines(errors))]
+#[non_exhaustive]
 pub struct UpdateError {
     /// Every problem that was found, in the order of the entries
     pub errors: Vec<EntryError>,
@@ -372,6 +385,7 @@ pub struct UpdateError {
 /// A problem with one of the entries given to [`Koil::update`](crate::Koil::update)
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("Entry {entry}: {kind}")]
+#[non_exhaustive]
 pub struct EntryError {
     /// Index of the entry in the entries given to [`Koil::update`](crate::Koil::update)
     pub entry: usize,
@@ -492,6 +506,7 @@ impl EntryErrorKind {
 /// Only names that do not exist yet are checked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("Entry {entry}: {kind}")]
+#[non_exhaustive]
 pub struct EntryWarning {
     /// Index of the entry in the entries given to [`Koil::update`](crate::Koil::update)
     pub entry: usize,

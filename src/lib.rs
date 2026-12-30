@@ -174,11 +174,11 @@ impl Default for Settings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-/// Represent a filesystem operation
+/// A change on the filesystem that an apply makes
 pub enum Action {
-    /// `rm -rf <name>`
+    /// Move a dir to the trash, with everything in it
     DeleteDir(PathBuf),
-    /// `rm -f <name>`
+    /// Move a file to the trash
     DeleteFile(PathBuf),
     /// `mv <src> <dst>`
     Rename(PathBuf, PathBuf),
@@ -233,6 +233,7 @@ impl Action {
 
 /// What [`Koil::update_and_open`] did
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Updated {
     /// Names that can be used, but are not recommended, see [`Koil::update`]
     pub warnings: Vec<EntryWarning>,
@@ -247,6 +248,7 @@ pub struct Updated {
 
 /// A change that applying would make, see [`Koil::changes`]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Change {
     pub action: Action,
     /// The indexes of the changes (in the list this one is in) that it can not be applied
@@ -378,6 +380,7 @@ pub struct Pending {
 /// An apply of [`Koil::history`], as [`Koil::undo_only`] can revert it, see
 /// [`Koil::undoable`]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Undoable {
     pub applied: Applied,
     /// The indexes of the newer applies (in the list this one is in) that it can not be undone
@@ -395,6 +398,7 @@ pub struct Undoable {
 /// A step of an apply of [`Koil::history`], as [`Koil::undo_some`] can revert it without the
 /// rest of its apply, see [`Undoable::steps`]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UndoableStep {
     /// The steps it can not be undone without, only directly, each as the index of its apply
     /// (in the list this one's apply is in) and its index in that apply's steps: those that
@@ -412,6 +416,7 @@ pub struct UndoableStep {
 
 /// What opening a location would list, see [`Koil::preview`]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Preview {
     /// The first ones, in the listing's order, without IDs, as nothing is open
     pub entries: Vec<Entry>,
@@ -425,6 +430,7 @@ pub struct Preview {
 
 /// What [`Koil::apply`] or [`Koil::undo`] did
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Report {
     /// How many changes were made on the filesystem
     pub changes: usize,
@@ -1520,9 +1526,9 @@ impl Koil {
         serde_json::to_string(self).expect("koil state is always valid JSON")
     }
 
-    /// Continue a session saved with [`Koil::save_state`]
-    pub fn load_state(state: &str) -> serde_json::Result<Koil> {
-        serde_json::from_str(state)
+    /// Continue a session saved with [`Koil::save_state`]. It fails if `state` is not one
+    pub fn load_state(state: &str) -> io::Result<Koil> {
+        Ok(serde_json::from_str(state)?)
     }
 
     /// The path that `id` pointed to when koil first saw it, `None` if the ID is not known.
@@ -1862,6 +1868,7 @@ impl Koil {
                         step: step.clone(),
                         done: ran.len(),
                         total,
+                        partly,
                         source,
                     });
                     break;
