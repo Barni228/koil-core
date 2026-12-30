@@ -1558,6 +1558,14 @@ pub(crate) fn into_itself(src: &Path, dst: &Path) -> io::Error {
     )
 }
 
+/// Why nothing can be put in `path`, which is a file by then
+pub(crate) fn not_a_dir(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotADirectory,
+        format!("`{}` isn't a directory", shown(path)),
+    )
+}
+
 fn already_exists(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,

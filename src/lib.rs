@@ -1000,7 +1000,7 @@ impl Koil {
     /// Nothing is deleted for good: a delete where there is no trash fails with
     /// [`KoilError::NoTrash`] before anything runs (see [`Koil::apply_only`] for doing it).
     pub fn apply(&mut self) -> Result<Report, KoilError> {
-        can_move(&self.diff.clone().actions())?;
+        can_run(&self.diff.clone().actions())?;
         let actions = self.compute_actions();
         self.run_actions(&actions)
     }
@@ -1026,7 +1026,7 @@ impl Koil {
         let actions: Vec<Action> = (self.pick(|a| picked.contains(a)).into_iter())
             .filter_map(|(action, applied)| applied.then_some(action))
             .collect();
-        can_move(&actions)?;
+        can_run(&actions)?;
         let steps = disk::once(|| planner::plan_actions(&actions, on_disk, disk::is_dir));
         self.run_keeping(&steps, &ForGood::only(for_good))
     }
@@ -2774,19 +2774,28 @@ fn can_delete(actions: &[Action], for_good: &ForGood) -> Result<(), KoilError> {
     }
 }
 
-/// Fails with [`KoilError::ApplyFailed`] if one of `actions`, which none of ran yet, moves a dir
-/// into itself (see [`diff::moved_into_itself`]), which would fail halfway
-fn can_move(actions: &[Action]) -> Result<(), KoilError> {
-    match diff::moved_into_itself(actions) {
-        Some(action @ Action::Rename(from, to)) => Err(KoilError::ApplyFailed {
+/// Fails with [`KoilError::ApplyFailed`] if one of `actions`, which none of ran yet, moves or
+/// copies a dir into itself (see [`diff::goes_into_itself`]), or puts something in what others
+/// have as a file (see [`diff::goes_in_a_file`]), which would fail halfway
+fn can_run(actions: &[Action]) -> Result<(), KoilError> {
+    let refused = |action: &Action, source| {
+        Err(KoilError::ApplyFailed {
             action: action.clone(),
             done: 0,
             total: actions.len(),
             partly: false,
-            source: apply::into_itself(from, to),
-        }),
-        _ => Ok(()),
+            source,
+        })
+    };
+    if let Some(action @ (Action::Rename(from, to) | Action::Copy(from, to))) =
+        diff::goes_into_itself(actions)
+    {
+        return refused(action, apply::into_itself(from, to));
     }
+    if let Some((action, file)) = diff::goes_in_a_file(actions) {
+        return refused(action, apply::not_a_dir(file));
+    }
+    Ok(())
 }
 
 /// Leave out of `picked` every item that needs one that is not picked, also through others,

@@ -871,10 +871,11 @@ pub struct Way<'a> {
 }
 
 /// The first of `actions` (see [`Diff::actions`]) that moves a dir into itself, by moving it
-/// into another that is moved into it, in any listing: `update` rejects it in the listing where
-/// one of them is written, but what was a copy into the other is a move once the entry it is of is
-/// deleted in another listing, where there is no entry to say it of
-pub fn moved_into_itself(actions: &[Action]) -> Option<&Action> {
+/// into another that is moved into it, in any listing, or copies one into itself: `update` rejects
+/// it in the listing where one of them is written, but what was a copy into the other is a move
+/// once the entry it is of is deleted in another listing, where there is no entry to say it of, and
+/// another program can rename a dir to one that its copy goes in
+pub fn goes_into_itself(actions: &[Action]) -> Option<&Action> {
     // a file takes nothing along: what goes in it goes in the new dir made at its path
     let renamed: HashMap<&Path, &Path> = (actions.iter())
         .filter_map(|action| match action {
@@ -882,9 +883,15 @@ pub fn moved_into_itself(actions: &[Action]) -> Option<&Action> {
             _ => None,
         })
         .collect();
+    let spelling = Spelling::default();
     (actions.iter()).find(|action| {
-        let Action::Rename(from, to) = action else {
-            return false;
+        let (from, to) = match action {
+            Action::Rename(from, to) => (from, to),
+            Action::Copy(from, to) => {
+                let (from_key, to_key) = (spelling.key(from), spelling.key(to));
+                return to_key != from_key && to_key.starts_with(&from_key) && disk::is_dir(from);
+            }
+            _ => return false,
         };
         let mut at = to.as_path();
         // each takes it along once at most
@@ -898,5 +905,26 @@ pub fn moved_into_itself(actions: &[Action]) -> Option<&Action> {
             at = renamed[dir];
         }
         false
+    })
+}
+
+/// The first of `actions` that puts something in a path where others put a file, and that file:
+/// `update` rejects it in the listing where that is written, but not where a dir was at its path,
+/// which was renamed and took along what goes in it, once another program deletes that dir
+pub fn goes_in_a_file(actions: &[Action]) -> Option<(&Action, &Path)> {
+    let spelling = Spelling::default();
+    let files: HashMap<PathBuf, &Path> = (actions.iter())
+        .filter_map(|action| match action {
+            Action::CreateFile(to) => Some(to),
+            Action::Rename(from, to) | Action::Copy(from, to) if !disk::is_dir(from) => Some(to),
+            _ => None,
+        })
+        .map(|to| (spelling.key(to).into_owned(), to.as_path()))
+        .collect();
+    (actions.iter()).find_map(|action| {
+        let key = spelling.key(action.creates()?);
+        let file = (key.ancestors().skip(1)).find_map(|dir| files.get(dir))?;
+        // a dir that is there still goes away for the file, with what is put in it before that
+        (!disk::is_dir(file)).then_some((action, *file))
     })
 }

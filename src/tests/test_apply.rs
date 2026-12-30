@@ -1909,6 +1909,70 @@ fn test_dir_goes_in_one_that_leaves_what_goes_in_it() {
     }
 }
 
+/// Whether applying all of `koil` fails before anything runs, and leaves `root` as it is
+fn is_refused_whole(koil: &mut Koil, root: &Path) -> bool {
+    let before = snapshot(root);
+    let refused = matches!(
+        koil.apply(),
+        Err(KoilError::ApplyFailed { done: 0, .. }) if !koil.changes().is_empty()
+    );
+    refused && before == snapshot(root)
+}
+
+#[test]
+fn test_refused_before_a_copy_into_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("b"), "").unwrap();
+    let mut koil = Koil::default();
+    koil.open(root).unwrap();
+    // a copy in a new dir, which the copied one is by now
+    let entries = [
+        keep(&koil, "a/"),
+        with_id(id(&koil, "a"), "c/a"),
+        with_id(id(&koil, "b"), "b2"),
+        without_id("new"),
+    ];
+    koil.update(&entries).unwrap();
+    fs::rename(root.join("a"), root.join("c")).unwrap();
+    koil.sync(&entries).unwrap();
+    assert!(is_refused_whole(&mut koil, root));
+    // the rest can be applied without it
+    let rest: Vec<Action> = (koil.compute_actions().into_iter())
+        .filter(|action| !matches!(action, Action::Copy(..)))
+        .collect();
+    assert_eq!(2, rest.len());
+    koil.apply_only(&rest, &[]).unwrap();
+}
+
+#[test]
+fn test_refused_before_something_goes_in_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("b"), "").unwrap();
+    let mut koil = Koil::default();
+    koil.open(root).unwrap();
+    // what is written in `a` goes with it, so there can be a file at its name
+    let entries = [
+        with_id(id(&koil, "a"), "moved/"),
+        without_id("a"),
+        with_id(id(&koil, "b"), "b2"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.open("a").unwrap();
+    koil.update(&[without_id("new")]).unwrap();
+    let mut whole = koil.clone();
+    whole.apply().unwrap();
+    assert!(root.join("moved/new").exists() && root.join("a").is_file());
+    whole.undo().unwrap();
+    // it is gone, so nothing takes `a/new` along
+    fs::remove_dir(root.join("a")).unwrap();
+    koil.open(root).unwrap();
+    assert!(is_refused_whole(&mut koil, root));
+}
+
 #[test]
 fn test_dir_replaced_by_one_inside() {
     for renamed in [false, true] {
