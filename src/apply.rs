@@ -316,6 +316,7 @@ pub(crate) fn delete_for_good(
 
 /// Why an [`Undo`] step can not run now (see [`Undoable::blocked`](crate::Undoable::blocked))
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Blocked {
     /// Nothing is at the path it trashes or moves, or the dir it puts something in is gone
     Missing(#[serde(with = "crate::serde_path")] PathBuf),
