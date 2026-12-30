@@ -51,6 +51,7 @@ impl FindIndex {
         self.ends.len()
     }
 
+    /// Whether it has no paths
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
     }

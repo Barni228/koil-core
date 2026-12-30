@@ -11,21 +11,22 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The order of [`Koil::listing`] (see [`Koil::compare`]): the dirs with IDs, the files with
-/// IDs, then the new entries, each sorted by [`Sort::by`], and then by name
-/// Without [`Sort::dirs_first`], the dirs and files with IDs are sorted together
+/// IDs, then the new entries, each sorted by [`Sort::by`], and then by name.
+///
+/// Without [`Sort::dirs_first`], the dirs and files with IDs are sorted together.
 /// New entries are not on disk, so a [`SortBy`] that [`reads_metadata`](SortBy::reads_metadata)
-/// sorts them only by name
-/// `reverse` turns the order within each of those groups around, but not the groups
+/// sorts them only by name.
+/// `reverse` turns the order within each of those groups around, but not the groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sort {
     pub by: SortBy,
     /// The other way round: from Z to A, smallest first, oldest first
     pub reverse: bool,
-    /// Dirs before files (the default), else sorted together, like `1/`, `2.txt`, `3/`
+    /// Dirs before files (the default), else sorted together, like `1/`, `2.txt`, `3/`.
     /// By [`SortBy::Size`] or [`SortBy::Disk`], the dirs whose sizes are not known (only how
     /// many entries they have, see [`Koil::listing_with`]) go after the files, and by
-    /// [`SortBy::Items`] all of them go before the files, which have none
+    /// [`SortBy::Items`] all of them go before the files, which have none.
     pub dirs_first: bool,
 }
 
@@ -55,8 +56,8 @@ pub enum SortBy {
     /// [`Koil::listing_with`]), or else, after those, by how many entries it has
     Size,
     /// Biggest first by the space it takes on disk (see [`disk_size`]), a dir as by
-    /// [`SortBy::Size`]
-    /// On Windows it is much slower to read, as every file is opened
+    /// [`SortBy::Size`].
+    /// On Windows it is much slower to read, as every file is opened.
     Disk,
     /// The dirs with the most in them first: every entry in one, and in the dirs in it, if a
     /// frontend counts them (see [`Koil::listing_with`]), or else, after those, how many it has
@@ -281,11 +282,12 @@ fn is_elsewhere(flags: u32) -> bool {
 
 /// The space that what is at `path` (whose metadata, of the link itself for a link, is `meta`)
 /// takes on disk: the blocks it has, so less than its size for a sparse or compressed file, and
-/// a whole block for a small one (or nothing, where the filesystem keeps it with its name)
-/// `None` if it can not be read
+/// a whole block for a small one (or nothing, where the filesystem keeps it with its name).
+///
+/// `None` if it can not be read.
 /// On Windows the file is opened for it (`meta` from a directory walk does not have it), which
 /// is much slower than reading its size, or if it can not be, as Windows' own `pagefile.sys`, the
-/// dir it is in is read
+/// dir it is in is read.
 #[cfg(unix)]
 pub fn disk_size(_path: &Path, meta: &fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -356,8 +358,9 @@ impl Koil {
     /// What is on disk at the path of `id` (of a link itself, for a link): as koil read it
     /// when it last read the open dir (see [`Koil::sync`]), if the listing has it, else as it
     /// is now, `None` if the ID is not known or nothing can be read there, or in the drives, if
-    /// a network drive did not say it soon
-    /// A frontend can show what the listing is sorted by with it, like a file's size
+    /// a network drive did not say it soon.
+    ///
+    /// A frontend can show what the listing is sorted by with it, like a file's size.
     pub fn metadata(&self, id: Id) -> Option<Metadata> {
         let index = self.index_of(id)?;
         match self.seen.get(&index) {

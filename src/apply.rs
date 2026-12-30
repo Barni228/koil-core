@@ -1,3 +1,6 @@
+//! The steps that an apply and an undo run: an [`Action`] makes a change on disk, and gives the
+//! [`Undo`] that reverts it
+
 use crate::disk::{self, real};
 use crate::progress::{FileCopy, Progress, Volumes};
 use crate::spelling::Spelling;
@@ -13,8 +16,9 @@ use std::{fmt, fs, io, thread};
 impl Action {
     /// What this action deletes for good, if it is a delete and there is no trash to move it
     /// to (see [`trash::has_trash`]), which a frontend asks user about before it lets the
-    /// apply do it (its `for_good`, see [`Koil::apply_only`](crate::Koil::apply_only))
-    /// Asks the disk, which a frontend calls only on what it shows
+    /// apply do it (its `for_good`, see [`Koil::apply_only`](crate::Koil::apply_only)).
+    ///
+    /// Asks the disk, which a frontend calls only on what it shows.
     pub fn deletes_for_good(&self) -> Option<&Path> {
         match self {
             Action::DeleteFile(n) | Action::DeleteDir(n) if !trash::has_trash(n) => Some(n),
@@ -23,9 +27,10 @@ impl Action {
     }
 
     /// Run this action on the filesystem, deleted paths are moved to the trash, and where
-    /// there is none, it fails (see [`trash::trash`])
-    /// Never overwrites an existing path, the planner makes sure it was removed first
-    /// Returns the step that reverts it, or `None` if it changed nothing
+    /// there is none, it fails (see [`trash::trash`]).
+    ///
+    /// Never overwrites an existing path, the planner makes sure it was removed first.
+    /// Returns the step that reverts it, or `None` if it changed nothing.
     pub fn run(&self) -> io::Result<Option<Undo>> {
         self.run_telling(&Progress::default())
     }
@@ -106,9 +111,10 @@ impl fmt::Display for Action {
     }
 }
 
-/// A step that reverts an [`Action`] that was run
+/// A step that reverts an [`Action`] that was run.
+///
 /// Nothing is deleted for good, what the action created is moved to the trash, unless there
-/// is none and user says so (see [`Undo::deletes_for_good`])
+/// is none and user says so (see [`Undo::deletes_for_good`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Undo {
     /// Move a created path to the trash
@@ -186,8 +192,9 @@ impl Undo {
     /// What this step deletes for good, if it trashes what an apply made and there is no
     /// trash to move it to (see [`trash::has_trash`]), which a frontend asks user about
     /// before it lets the undo do it (its `for_good`, see
-    /// [`Koil::undo_some`](crate::Koil::undo_some))
-    /// Asks the disk, which a frontend calls only on what it shows
+    /// [`Koil::undo_some`](crate::Koil::undo_some)).
+    ///
+    /// Asks the disk, which a frontend calls only on what it shows.
     pub fn deletes_for_good(&self) -> Option<&Path> {
         match self {
             Undo::Trash(n) if !trash::has_trash(n) => Some(n),

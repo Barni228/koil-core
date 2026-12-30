@@ -55,8 +55,9 @@ fn shown_part(part: &str) -> Cow<'_, str> {
 
 /// `path` (a name, or any path) as a frontend shows it on a line of text, which can not have
 /// every name as it is: with `/` (see [`with_slashes`]), and in each part, `␣` for a no-break
-/// space and for a space at its edges, and `�` for a line break and for what is not Unicode
-/// [`Koil::read_shown`] reads an entry's name back, and [`Koil::read_location`] a dir's
+/// space and for a space at its edges, and `�` for a line break and for what is not Unicode.
+///
+/// [`Koil::read_shown`] reads an entry's name back, and [`Koil::read_location`] a dir's.
 pub fn shown_name(path: &Path) -> String {
     let path = with_slashes(path);
     let path = path.to_string_lossy();
@@ -114,8 +115,9 @@ impl Koil {
     /// `entry` as a frontend reads it back from a listing it showed as text, with its names as
     /// [`shown_name`] gives them: each part of its name that shows the part of its ID's path in
     /// the same place from the end is that part, so a line user did not change is not read as
-    /// a rename (`a�` is the `a\xff` or the `a\n` it shows), nor one moved elsewhere (`dir/a�`)
-    /// Where user changed the part, what is left of the characters it could not show stays
+    /// a rename (`a�` is the `a\xff` or the `a\n` it shows), nor one moved elsewhere (`dir/a�`).
+    ///
+    /// Where user changed the part, what is left of the characters it could not show stays.
     pub fn read_shown(&self, mut entry: Entry) -> Entry {
         let Some(path) = entry.id.and_then(|id| self.path_of(id)) else {
             return entry;
@@ -141,8 +143,9 @@ impl Koil {
 
     /// What is on disk at `path` (relative to [`Koil::current_dir`]), written as
     /// [`shown_name`] shows it: where a part has a stand-in and nothing has that name, what
-    /// is shown so in the dir it is in (what is open, or else the first by name)
-    /// `None` if there is nothing, or `path` has no stand-in, so it is what it says
+    /// is shown so in the dir it is in (what is open, or else the first by name).
+    ///
+    /// `None` if there is nothing, or `path` has no stand-in, so it is what it says.
     pub fn path_shown(&self, path: &Path) -> Option<PathBuf> {
         if !path.to_str()?.contains(stands_in) {
             return None;

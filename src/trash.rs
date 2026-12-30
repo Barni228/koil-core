@@ -33,13 +33,14 @@ pub struct Trashed {
 /// network share (SMB, on macOS and Windows) or, on Windows, a removable drive, nor what its
 /// trash does not take. [`trash`](fn@trash) refuses it, and koil deletes it for good only where
 /// user says so (the `for_good` of [`Koil::apply_only`](crate::Koil::apply_only) and the undos).
-/// A path that is not there yet is told by the closest dir it would be in
+///
+/// A path that is not there yet is told by the closest dir it would be in.
 /// macOS asks `NSFileManager` for the trash of its volume, which makes it if nothing was
 /// trashed there yet. On Windows only a fixed drive has a recycle bin, which user can turn off,
 /// and it takes nothing larger than it may hold, no path of 260 characters or more, and no name
 /// that only a `\\?\` path can have (`x.`, `aux`), so for a dir each file in it is asked its
 /// size (see `recycle.rs`). The freedesktop trash (Linux) has one on every volume, or fails to
-/// trash without deleting anything, and so does the web's
+/// trash without deleting anything, and so does the web's.
 pub fn has_trash(path: &Path) -> bool {
     #[cfg(test)]
     if no_trash_here(path) {
@@ -78,9 +79,10 @@ pub(crate) fn closest_there(path: &Path) -> &Path {
         .unwrap_or(path)
 }
 
-/// Move `path` to the trash
+/// Move `path` to the trash.
+///
 /// Refused where there is none, before anything is tried, and what else can not go there (see
-/// [`has_trash`]) by the system
+/// [`has_trash`]) by the system.
 pub fn trash(path: &Path) -> io::Result<Trashed> {
     #[cfg(test)]
     if no_trash_here(path) {

@@ -167,9 +167,10 @@ pub struct Synced {
 }
 
 /// A change to the entries of a listing, so it shows what changed on disk (see
-/// [`Koil::sync`])
+/// [`Koil::sync`]).
+///
 /// The entries it is about are found by their ID and name (and whether they are dirs, for new
-/// ones), as they were given to `sync`
+/// ones), as they were given to `sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edit {
     /// Add this entry: it is new on disk, or came back, or was moved into the open dir
@@ -204,21 +205,21 @@ pub struct Conflict {
 /// How something changed on disk against what user changed, see [`Conflict`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictKind {
-    /// User deleted it, but it was renamed or moved on disk
+    /// User deleted it, but it was renamed or moved on disk.
     /// It is kept for now, so it is not deleted under a name that user never saw; resolving
-    /// deletes it
+    /// deletes it.
     Deleted,
-    /// User renamed or moved it, but it was renamed or moved somewhere else on disk
+    /// User renamed or moved it, but it was renamed or moved somewhere else on disk.
     /// User's paths are kept for now; resolving keeps it where it is on disk, and makes the
-    /// rest of user's paths copies of it
+    /// rest of user's paths copies of it.
     Renamed,
     /// User renamed, moved or copied it, but it is gone from disk (deleted, or moved where koil
-    /// does not see it go), so that can not be done
-    /// What user wrote is dropped for now; resolving creates it as new, empty files or dirs
+    /// does not see it go), so that can not be done.
+    /// What user wrote is dropped for now; resolving creates it as new, empty files or dirs.
     Gone,
     /// It is new on disk (or was renamed or moved there), at a path user wrote for another
-    /// entry, so the listing has that path twice, which `update` rejects
-    /// Both are kept for now; resolving deletes it, so user's entry can be there
+    /// entry, so the listing has that path twice, which `update` rejects.
+    /// Both are kept for now; resolving deletes it, so user's entry can be there.
     Taken,
 }
 
@@ -289,18 +290,20 @@ impl Koil {
     /// Read the open dir (or pattern) from disk again, to follow what changed there since koil
     /// read it, and in the dirs of the changes made in other listings (see
     /// [`Koil::watched`]), and return how `entries` should change to show it: the listing as
-    /// user has it now, maybe edited, but not given to [`Koil::update`] yet
+    /// user has it now, maybe edited, but not given to [`Koil::update`] yet.
+    ///
     /// A path that is gone, whose file is now somewhere else in the view or in the dir it was
-    /// in (the same device and inode on Unix, or number on Windows), was renamed or moved there, and its ID follows it, with what is inside it and every change made to it
+    /// in (the same device and inode on Unix, or number on Windows), was renamed or moved there,
+    /// and its ID follows it, with what is inside it and every change made to it.
     /// A new path gets a new ID, and a path that is gone keeps its ID, which `update` rejects
-    /// then ([`EntryErrorKind::NotOnDisk`](crate::EntryErrorKind::NotOnDisk))
+    /// then ([`EntryErrorKind::NotOnDisk`](crate::EntryErrorKind::NotOnDisk)).
     /// The open dir is followed too, if it (or a dir it is in) was renamed or moved within the
-    /// dir it was in; if it is gone, its closest parent is opened ([`Synced::moved`])
+    /// dir it was in; if it is gone, its closest parent is opened ([`Synced::moved`]).
     /// What changed against what user changed is returned in [`Synced::conflicts`], and stays
-    /// as its [`ConflictKind`] says until [`Koil::resolve`]
+    /// as its [`ConflictKind`] says until [`Koil::resolve`].
     /// In the drives (see [`Koil::shows_drives`]), it adds the drives that came, and removes
-    /// the entries of those that went
-    /// If reading fails, nothing changes
+    /// the entries of those that went.
+    /// If reading fails, nothing changes.
     pub fn sync(&mut self, entries: &[Entry]) -> io::Result<Synced> {
         if self.current_dir.as_os_str().is_empty() {
             return Ok(Synced::default());
@@ -354,9 +357,10 @@ impl Koil {
 
     /// What a frontend should watch, to call [`Koil::sync`] when something there changes on
     /// disk: the open dir (and what is inside its dirs, for a pattern), the dir it is in (so
-    /// its rename is seen), and the dirs of the changes made in other listings
+    /// its rename is seen), and the dirs of the changes made in other listings.
+    ///
     /// Nothing in the drives (see [`Koil::shows_drives`]): a drive that comes or goes is no
-    /// change in a dir
+    /// change in a dir.
     pub fn watched(&self) -> Watched {
         if self.current_dir.as_os_str().is_empty() || self.shows_drives() {
             return Watched::default();

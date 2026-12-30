@@ -15,8 +15,8 @@ use std::path::{Component, Path, PathBuf};
 /// What a location given to [`Koil::open`] means, see [`Koil::read_location`]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
-    /// The dir to open, or the base dir of [`Location::pattern`], absolute
-    /// It does not have to exist, opening it then fails
+    /// The dir to open, or the base dir of [`Location::pattern`], absolute.
+    /// It does not have to exist, opening it then fails.
     pub dir: PathBuf,
     /// The pattern of the paths to show, relative to [`Location::dir`](field@Location::dir),
     /// `None` for a dir
@@ -377,22 +377,23 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 impl Koil {
     /// What [`Koil::open`] would open for `location`, with a pattern read as a regex if
     /// `regex`, else as a glob (`open` uses [`Settings::regex`]), without opening it, or
-    /// checking that the dir exists, or that the pattern is valid
+    /// checking that the dir exists, or that the pattern is valid.
+    ///
     /// A `~` at its start, before a `/` or nothing, is the home dir, also right after the
     /// quote that starts it (`"~/my dir"`, which a shell would not expand, but nobody means a
-    /// dir named `~`, which is written `\~` or `./~`)
+    /// dir named `~`, which is written `\~` or `./~`).
     /// A location that is a dir as it is written is that dir (also a name with quotes or `\`
     /// in it, like `it's`), else it is read like a shell reads one word, but not split at
     /// spaces: what is in `'...'` or `"..."` is quoted, and so is a character after a `\`
     /// (taken off), which only escapes what is not an ASCII letter or digit (so a regex's `\d`
-    /// stays one), and on Windows never does. A quote that is not closed is a plain character
+    /// stays one), and on Windows never does. A quote that is not closed is a plain character.
     /// The base dir is the longest part before a `/` that is a dir, as written or as read (else
     /// the root, or [`Koil::current_dir`] for a relative location), then every part after it
     /// until the first with a special character that is not quoted (`*?[{` for a glob, and
     /// `.,*+?()[]{}|^$\` for a regex), which starts the pattern, where the quoted characters
-    /// that are special in it are escaped
+    /// that are special in it are escaped.
     /// On Windows, a drive's name alone (`C:`) is its root, and `/` is the drives (`..` of a
-    /// drive's root too), see [`Koil::shows_drives`]
+    /// drive's root too), see [`Koil::shows_drives`].
     pub fn read_location<P: AsRef<Path>>(&self, location: P, regex: bool) -> Location {
         let location = location.as_ref();
         let text = location.to_string_lossy();
@@ -422,23 +423,24 @@ impl Koil {
     /// What `location`, written up to where it is being written, can go on as, for a frontend
     /// to complete it like a shell: the dirs its last part (after its last `/`) can be the
     /// start of, in the dir before that part, read like [`Koil::read_location`] reads it (with
-    /// [`Settings::regex`] of `settings`), or in [`Koil::current_dir`] if it has no `/`
+    /// [`Settings::regex`] of `settings`), or in [`Koil::current_dir`] if it has no `/`.
+    ///
     /// They are the dirs on disk, as [`shown_name`] shows them, without hidden ones unless [`Settings::show_hidden`] is on
     /// or the part starts with a `.`, and without ignored ones if
     /// [`Settings::respect_gitignore`] is on, the dirs that are new in the diff (which
-    /// [`Koil::open`] can open), and `..` for a part that is `.` or `..`
+    /// [`Koil::open`] can open), and `..` for a part that is `.` or `..`.
     /// If none of them starts with the part, they are the ones that have its characters in
     /// order, with anything between them, like zsh's fuzzy `r:|?=**` matcher: `myt` gives
-    /// `my_tools`, and `own` gives `Downloads`
-    /// Case is ignored unless the part has an uppercase letter, like vim's `smartcase`
+    /// `my_tools`, and `own` gives `Downloads`.
+    /// Case is ignored unless the part has an uppercase letter, like vim's `smartcase`.
     /// A name can be written as it is, even one like `a[1]`, as a location that is a dir as
-    /// written is never read as a pattern
+    /// written is never read as a pattern.
     /// The `~` alone completes to `~/`. Nothing completes if the part's dir is not a dir, or is
-    /// a pattern, or the part starts in quotes (or after an escaped `/`)
+    /// a pattern, or the part starts in quotes (or after an escaped `/`).
     /// On Windows, in the drives (see [`Koil::shows_drives`]: `/`, or the part with no `/`
     /// before it while they are open) the names are the drives' (`C:/`), and a part with no
     /// `/` before it that is a letter, or a letter and a `:`, is also the start of a drive's,
-    /// wherever it is written (`t` gives `T:/`, as well as the dirs that start with `t`)
+    /// wherever it is written (`t` gives `T:/`, as well as the dirs that start with `t`).
     pub fn complete(&self, location: &str, settings: &Settings) -> Completion {
         self.completion(location, settings, false)
     }

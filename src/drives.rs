@@ -25,9 +25,10 @@ pub(crate) fn is_drives(path: &Path) -> bool {
 
 /// Whether koil reads `path` in the drives (see [`Koil::shows_drives`]): it has a root, but no
 /// drive (`/`, `/C:/x` or `/x`), only on Windows, which itself reads it on the drive of its
-/// current dir
+/// current dir.
+///
 /// A frontend must not look for such a path on disk as it is: koil reads `/C:/x` as `C:/x`,
-/// and `/x`, which is not on a drive, is nowhere
+/// and `/x`, which is not on a drive, is nowhere.
 pub fn in_drives(path: &Path) -> bool {
     cfg!(windows) && path.components().next() == Some(Component::RootDir)
 }
@@ -168,16 +169,17 @@ impl Koil {
     /// Whether the drives are open: only on Windows, where `..` of a drive's root (`C:/..`)
     /// opens them, as there is no dir they are in, and so does `/` ([`Koil::location`] then),
     /// which is a root without a drive, so a path that has one but no drive (`/x`) is in
-    /// them, not on the drive of the open dir, as Windows has it, and `/C:/x` is `C:/x`
+    /// them, not on the drive of the open dir, as Windows has it, and `/C:/x` is `C:/x`.
+    ///
     /// The listing then has the root of each drive (named `C:`, its ID's path is `C:\`), as
     /// a dir, also one that can not be read (no disk in it): it only lists them, so a drive
     /// renamed, or anything else written there, is an error, and a drive left out of it stays
     /// (see [`Koil::update`]). A drive's ID can not be written in another listing either, as
-    /// it can not be moved or copied ([`EntryErrorKind::Drive`])
+    /// it can not be moved or copied ([`EntryErrorKind::Drive`]).
     /// [`Koil::current_dir`] is `/` then, which is no dir on disk (see [`in_drives`]), and
     /// relative paths start with a drive's name (`C:/x`), a pattern can not be opened there
     /// ([`OpenError::PatternInDrives`](crate::OpenError::PatternInDrives)), and nothing is
-    /// watched ([`Koil::watched`])
+    /// watched ([`Koil::watched`]).
     pub fn shows_drives(&self) -> bool {
         is_drives(&self.current_dir)
     }

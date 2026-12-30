@@ -74,6 +74,8 @@ cargo clippy --all-targets
 cargo fmt
 ```
 
+docs.rs joins the lines of a doc comment, so one of a public item that has more than one sentence ends each with a `.`, also where a new line starts, and has an empty line after the first, which is what lists of items show. One sentence alone, and what is not public, needs none.
+
 ## Architecture
 
 The pipeline is `Koil::update` → the `Diff` accumulator → `Diff::compute_actions` → `planner::plan_actions`.

@@ -65,6 +65,7 @@ impl Warning {
     }
 }
 
+/// Why an apply, an undo, or anything else that changes what is on disk failed, or can not run
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum KoilError {
@@ -377,6 +378,7 @@ pub struct EntryError {
     pub kind: EntryErrorKind,
 }
 
+/// What is wrong with an entry, see [`EntryError`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EntryErrorKind {
@@ -399,9 +401,9 @@ pub enum EntryErrorKind {
     IntoDeleted(PathBuf),
 
     /// Something that is not deleted or moved away is already at this path, maybe hidden or
-    /// ignored, or with a name that only differs in case on a filesystem that ignores case
+    /// ignored, or with a name that only differs in case on a filesystem that ignores case.
     /// Or something else is written at this path where this listing does not show it (in the
-    /// listing of another dir, or as a nested name like `dir/A`), which applying would create
+    /// listing of another dir, or as a nested name like `dir/A`), which applying would create.
     AlreadyExists(PathBuf),
 
     /// The entry is a dir copied or moved to a path inside it: the move would fail, and the
@@ -441,9 +443,10 @@ pub enum EntryErrorKind {
 
 impl EntryErrorKind {
     /// What it says, with each path as `show` gives it (see [`KoilError::message`]): a name as
-    /// the listing has it is relative already, but what is not in the open dir is in full
+    /// the listing has it is relative already, but what is not in the open dir is in full.
+    ///
     /// A name that is wrong as it is written ([`EntryErrorKind::InvalidName`],
-    /// [`EntryErrorKind::NotADrive`]) stays so: shown relative, an absolute one would look fine
+    /// [`EntryErrorKind::NotADrive`]) stays so: shown relative, an absolute one would look fine.
     pub fn message(&self, show: impl Fn(&Path) -> String) -> String {
         match self {
             EntryErrorKind::UnknownId(id) => format!("ID `{id}` isn't recognized"),
@@ -484,8 +487,9 @@ impl EntryErrorKind {
 }
 
 /// Something about one of the entries given to [`Koil::update`](crate::Koil::update) that is
-/// not recommended, but does not stop the update
-/// Only names that do not exist yet are checked
+/// not recommended, but does not stop the update.
+///
+/// Only names that do not exist yet are checked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("Entry {entry}: {kind}")]
 pub struct EntryWarning {
@@ -494,6 +498,7 @@ pub struct EntryWarning {
     pub kind: EntryWarningKind,
 }
 
+/// What is not recommended about an entry, see [`EntryWarning`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EntryWarningKind {

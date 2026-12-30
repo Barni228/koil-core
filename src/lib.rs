@@ -62,10 +62,11 @@ pub use sort::{Metadata, Sort, SortBy, disk_size};
 pub use spelling::composed;
 pub use sync::{Conflict, ConflictKind, Edit, Synced, Watched};
 
-/// A stable handle of a path that koil has seen
+/// A stable handle of a path that koil has seen.
+///
 /// It never starts pointing to a different file, even after navigating or applying, but it
-/// follows its file when [`Koil::sync`] sees it renamed or moved on disk
-/// A frontend can show it however it likes, or hide it and keep it next to its entry
+/// follows its file when [`Koil::sync`] sees it renamed or moved on disk.
+/// A frontend can show it however it likes, or hide it and keep it next to its entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Id(pub u64);
@@ -76,13 +77,14 @@ impl Id {
     const MOVING: u64 = 1 << 52;
 
     /// This ID to move its file with: written in the listing of another dir, it copies the file
-    /// there, as nothing says that it is gone from its own dir, and this one moves it there
+    /// there, as nothing says that it is gone from its own dir, and this one moves it there.
+    ///
     /// The file is only gone from where it was while an entry has this ID: once none has, it
     /// stays there, where an entry that user cut in its own dir's listing is deleted. So a
     /// frontend gives it to what it moves from somewhere no listing shows it deleted (a file cut
-    /// in a file manager), which user does not expect to be deleted by taking its entry back
+    /// in a file manager), which user does not expect to be deleted by taking its entry back.
     /// It is the same file's in every other way ([`Koil::path_of`] and the rest take it too),
-    /// and [`Koil::listing`] gives it again until it is applied
+    /// and [`Koil::listing`] gives it again until it is applied.
     pub fn moving(self) -> Id {
         Id(self.0 | Id::MOVING)
     }
@@ -110,17 +112,17 @@ impl fmt::Display for Id {
 /// A single file or directory in a listing
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
-    /// The path this entry was before, `None` if it is new and should be created
+    /// The path this entry was before, `None` if it is new and should be created.
     /// One of another dir copies it here, but moves it if it is a [`Id::moving`] one, or if the
-    /// entry it had there was deleted
+    /// entry it had there was deleted.
     pub id: Option<Id>,
-    /// Path relative to the open dir
+    /// Path relative to the open dir.
     /// [`Koil::listing`] only gives plain names, but [`Koil::update`] also takes nested paths
-    /// like `dir/A`
+    /// like `dir/A`.
     #[serde(with = "serde_path")]
     pub name: PathBuf,
-    /// Whether this entry is a directory
-    /// [`Koil::update`] only uses it for new entries, an existing entry keeps its type
+    /// Whether this entry is a directory.
+    /// [`Koil::update`] only uses it for new entries, an existing entry keeps its type.
     pub is_dir: bool,
 }
 
@@ -128,18 +130,18 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Show hidden entries (names starting with `.`)
-    /// Hidden entries that were changed are always shown, so the change is not lost
+    /// Show hidden entries (names starting with `.`).
+    /// Hidden entries that were changed are always shown, so the change is not lost.
     pub show_hidden: bool,
 
     /// Hide paths that git ignores (`.gitignore` files, `.git/info/exclude`, and the global
-    /// excludes file), and the `.git` dir
-    /// Like git, it only works inside a git repo, and reads `.gitignore` files up to its root
-    /// Ignored entries that were changed are always shown, so the change is not lost
+    /// excludes file), and the `.git` dir.
+    /// Like git, it only works inside a git repo, and reads `.gitignore` files up to its root.
+    /// Ignored entries that were changed are always shown, so the change is not lost.
     pub respect_gitignore: bool,
 
-    /// [`Koil::open`] reads patterns as regexes, instead of globs
-    /// A pattern that is already open stays as it is until something else is opened
+    /// [`Koil::open`] reads patterns as regexes, instead of globs.
+    /// A pattern that is already open stays as it is until something else is opened.
     pub regex: bool,
 
     /// The order of [`Koil::listing`]
@@ -150,8 +152,8 @@ pub struct Settings {
     pub find_sort: Sort,
 
     /// Names that words do not find, nor anything in them, as if each was after a `-` in the
-    /// words (see [`Pattern::Find`]), like `node_modules`, where a `*` is any text
-    /// One that is a word to find is not left out, as user looks for it
+    /// words (see [`Pattern::Find`]), like `node_modules`, where a `*` is any text.
+    /// One that is a word to find is not left out, as user looks for it.
     pub find_skip: Vec<String>,
 }
 
@@ -249,8 +251,8 @@ pub struct Change {
     pub action: Action,
     /// The indexes of the changes (in the list this one is in) that it can not be applied
     /// without, only directly: the one that moves or deletes what is at the path it creates,
-    /// and the ones that create the new dir it creates something in
-    /// The renames of a cycle (like swapping two names) need each other
+    /// and the ones that create the new dir it creates something in.
+    /// The renames of a cycle (like swapping two names) need each other.
     pub needs: Vec<usize>,
 }
 
@@ -306,8 +308,9 @@ pub enum Ran {
 impl Ran {
     /// `history` (see [`Koil::history`]) with what was recorded in `ran`, in order, and not kept
     /// in it, as koil was stopped before it was done (the program was killed): an apply that is
-    /// not in it, as far as it ran, and without the steps that were undone
-    /// If the last is only about to be done, the disk says whether it was
+    /// not in it, as far as it ran, and without the steps that were undone.
+    ///
+    /// If the last is only about to be done, the disk says whether it was.
     pub fn recover(mut history: Vec<Applied>, mut ran: Vec<Ran>) -> Vec<Applied> {
         let last = match ran.pop() {
             Some(Ran::Applying { time, dir, undo }) => {
@@ -429,11 +432,17 @@ pub struct Report {
     pub warning: Option<Warning>,
 }
 
+/// A dir (or what a pattern or words find) opened to be edited as a list of entries, with the
+/// changes made to it that are not applied yet, and the applies that can be undone.
+///
+/// [`Koil::open`] opens one, [`Koil::listing`] gives its entries, [`Koil::update`] reads them back
+/// as user edited them, and [`Koil::apply`] makes the changes on disk.
 #[derive(Debug, Clone, TypedBuilder, Serialize, Deserialize)]
 #[builder(mutators(
-    /// Will ignore the given path (never show in the listing)
-    /// This can be used to hide the koil listing file
-    /// You can call this multiple times to ignore multiple files
+    /// Will ignore the given path (never show in the listing).
+    ///
+    /// This can be used to hide the koil listing file.
+    /// You can call this multiple times to ignore multiple files.
     pub fn ignore<P: Into<PathBuf>>(self, path: P) {
         self.ignore.insert(path.into());
     }
@@ -542,46 +551,48 @@ impl Default for Koil {
 // Public functions
 impl Koil {
     /// Open `location`, which is either a dir, or a pattern like `src/**/*.rs`, read as a glob,
-    /// or as a regex if [`Settings::regex`] is on
-    /// If it is relative, it will be opened relative to [`Koil::current_dir`]
+    /// or as a regex if [`Settings::regex`] is on.
+    ///
+    /// If it is relative, it will be opened relative to [`Koil::current_dir`].
     /// A dir can also be a new dir that was written in a listing, but does not exist yet,
-    /// then it is opened with an empty listing
+    /// then it is opened with an empty listing.
     /// A pattern shows every file and dir whose path matches it, relative to its base dir:
     /// the dirs before the first part with a special character (`*?[{` for a glob, and
     /// `.,*+?()[]{}|^$\` for a regex). A dir's path has a `/` at its end, so `,*/` shows only
     /// dirs, and `,*` only files. A glob's `*` never matches `/`, and a regex must match the
-    /// whole path, where `,` is any character except `/`
+    /// whole path, where `,` is any character except `/`.
     /// A regex can look around and back (`.*(?<!\.min)\.js`, `(,+)/\1\.rs`), see `fancy-regex`
-    /// for its syntax
+    /// for its syntax.
     /// Only `/` separates, also on Windows: a plain path with `\` (like one pasted from
     /// Windows) opens, and [`Koil::location`] then shows it with `/`, but in a pattern `\` is
-    /// an escape, as everywhere else (so `C:\src\*.rs` is not the glob `*.rs` in `src`)
-    /// It ignores case unless it has an uppercase letter (see [`Pattern`])
+    /// an escape, as everywhere else (so `C:\src\*.rs` is not the glob `*.rs` in `src`).
+    /// It ignores case unless it has an uppercase letter (see [`Pattern`]).
     /// A pattern fails with [`OverLimit`] if it matches or has to search more paths than
     /// [`Limits`] allow, dirs that nothing inside can match are never searched (also those that
     /// a regex rules out with a `(?!...)` at its start), and neither is the user's `Library` on
-    /// macOS, unless it is named (see [`Koil::not_searched`])
-    /// A path that is a dir is always opened as a dir, even if its name looks like a pattern
+    /// macOS, unless it is named (see [`Koil::not_searched`]).
+    /// A path that is a dir is always opened as a dir, even if its name looks like a pattern.
     /// It is read like a shell reads a path, without splitting it at spaces: what is quoted
     /// (`'my dir'`, `"my dir"`), or escaped with `\` (`my\ dir`, but not on Windows, where `\`
     /// is a separator) is never special in a pattern (`"[1]"*` is the glob `\[1\]*`), and
     /// [`Koil::location`] then shows it without quotes, and `~/` at its start is the home dir,
-    /// see [`Koil::read_location`]
+    /// see [`Koil::read_location`].
     /// The dir (or the base dir of the pattern) must be on disk or new in the diff, else it
-    /// fails with [`OpenError::NotFound`], or [`OpenError::NotADirectory`] if it is a file
+    /// fails with [`OpenError::NotFound`], or [`OpenError::NotADirectory`] if it is a file.
     /// On Windows, `..` of a drive's root (`C:/..`) and `/` open the drives, see
-    /// [`Koil::shows_drives`], and a drive's name alone (`C:`) is its root
-    /// This never adds changes, new dirs must be written in the listing
+    /// [`Koil::shows_drives`], and a drive's name alone (`C:`) is its root.
+    /// This never adds changes, new dirs must be written in the listing.
     pub fn open<P: AsRef<Path>>(&mut self, location: P) -> Result<(), OpenError> {
         self.atomically(|koil| koil.open_in_place(Place::Location(location.as_ref())))
     }
 
     /// Open what `words` find in `dir` and every dir in it (see [`Pattern::Find`]): files and
-    /// dirs by words in their paths, the best first (see [`Settings::find_sort`])
+    /// dirs by words in their paths, the best first (see [`Settings::find_sort`]).
+    ///
     /// `dir` is read as [`Koil::open`] reads a dir (from [`Koil::current_dir`], `~` for the home
     /// dir), and must be one, else it fails as `open` does for a dir. Afterwards
-    /// [`Koil::location`] is that dir, and [`Koil::pattern`] has the words
-    /// It fails with [`OverLimit`] as a pattern does
+    /// [`Koil::location`] is that dir, and [`Koil::pattern`] has the words.
+    /// It fails with [`OverLimit`] as a pattern does.
     pub fn find<P: AsRef<Path>>(&mut self, dir: P, words: &str) -> Result<(), OpenError> {
         self.atomically(|koil| koil.open_in_place(Place::Find(dir.as_ref(), words)))
     }
@@ -601,9 +612,10 @@ impl Koil {
 
     /// [`Koil::open`] `location` with `settings`, as one step: if it fails, nothing changes,
     /// the settings neither. Unlike [`Koil::set_settings`] and then `open`, what is open now is
-    /// not read again with them first
+    /// not read again with them first.
+    ///
     /// This is how a frontend opens something when it has no listing to read (it shows
-    /// something else), see [`Koil::update_and_open`] for when it has
+    /// something else), see [`Koil::update_and_open`] for when it has.
     pub fn open_with<P: AsRef<Path>>(
         &mut self,
         location: P,
@@ -616,9 +628,10 @@ impl Koil {
     }
 
     /// [`Koil::open_with`], until `stop` is set (see [`Koil::until`]), as a dir of 260,000 files
-    /// takes seconds to read
+    /// takes seconds to read.
+    ///
     /// A frontend can show what is in a dir with it while user is on it, and stop once it
-    /// shows something else
+    /// shows something else.
     pub fn open_until<P: AsRef<Path>>(
         &mut self,
         location: P,
@@ -630,10 +643,11 @@ impl Koil {
 
     /// Run `read`, which reads the open dir again, or opens another ([`Koil::open`],
     /// [`Koil::update_and_open`], [`Koil::sync`]), until `stop` is set (from another thread):
-    /// then it fails with an [`io::ErrorKind::Interrupted`] soon after, and nothing changes
-    /// What the system is asked for is waited for (a share whose server is gone)
+    /// then it fails with an [`io::ErrorKind::Interrupted`] soon after, and nothing changes.
+    ///
+    /// What the system is asked for is waited for (a share whose server is gone).
     /// Not for an apply or an undo: they run all the same, and only what they read after fails
-    /// (see [`Koil::with_progress`] for stopping one)
+    /// (see [`Koil::with_progress`] for stopping one).
     pub fn until<T>(&mut self, stop: Arc<AtomicBool>, read: impl FnOnce(&mut Koil) -> T) -> T {
         let before = self.stop.replace(stop);
         let result = read(self);
@@ -642,11 +656,12 @@ impl Koil {
     }
 
     /// What opening `location` with `settings` would list now, without opening it: the first
-    /// `most` entries, until `stop` is set (see [`Koil::until`])
+    /// `most` entries, until `stop` is set (see [`Koil::until`]).
+    ///
     /// A frontend can show it while user is still writing the location: it is not limited in
     /// how many paths match ([`Limits::matches`]), and only the first `most` of what a pattern
     /// matches are listed, as listing all of them took longer than finding them; all are read
-    /// only if the listing is sorted by what is on disk
+    /// only if the listing is sorted by what is on disk.
     pub fn preview<P: AsRef<Path>>(
         &self,
         location: P,
@@ -675,11 +690,12 @@ impl Koil {
     /// `settings`, until `stop` is set (see [`Koil::until`]), so a frontend can show what words
     /// being typed find at each key from it ([`Koil::preview_find_in`]), without walking it
     /// again: a home dir took a third of a second a key, and what the words found showed only
-    /// once user stopped typing for that long
+    /// once user stopped typing for that long.
+    ///
     /// It is what is on disk now: a frontend walks it again now and then, and opening the words
     /// walks the dir as ever. It has every path that any words can find (not over
     /// [`Limits::searched`]), but those that only a word that starts with a `.` finds while
-    /// hidden entries are not shown, and those that [`Settings::find_skip`] leaves out
+    /// hidden entries are not shown, and those that [`Settings::find_skip`] leaves out.
     pub fn find_index<P: AsRef<Path>>(
         &self,
         dir: P,
@@ -692,10 +708,11 @@ impl Koil {
     /// Every dir that [`Koil::find`] looks for words in, in `dir` (read as it reads it) with
     /// `settings`, and how many entries each has, until `stop` is set (see [`Koil::until`]):
     /// what makes finding there slow, so a frontend can tell what [`Settings::find_skip`] could
-    /// leave out
+    /// leave out.
+    ///
     /// They are in the order of their paths, so what is in a dir comes right after it, and
     /// `dir` is the first. It has no limit on how many paths it reads, as those who need it
-    /// most are over [`Limits::searched`]
+    /// most are over [`Limits::searched`].
     pub fn find_dirs<P: AsRef<Path>>(
         &self,
         dir: P,
@@ -721,10 +738,11 @@ impl Koil {
         self.preview_in(index, dir.as_ref(), words, settings, most, stop)
     }
 
-    /// The currently open directory as an absolute path, or the base dir of [`Koil::pattern`]
-    /// Names of entries are relative to it
+    /// The currently open directory as an absolute path, or the base dir of [`Koil::pattern`].
+    ///
+    /// Names of entries are relative to it.
     /// It is `/` while the drives are open, which is no dir on disk (see
-    /// [`Koil::shows_drives`])
+    /// [`Koil::shows_drives`]).
     pub fn current_dir(&self) -> &Path {
         &self.current_dir
     }
@@ -736,9 +754,10 @@ impl Koil {
 
     /// What is open, for frontends to show, as it can be given to [`Koil::open`] again:
     /// [`Koil::current_dir`], then a `/` and [`Koil::pattern`] if there is one, but words to
-    /// find, which are found again with [`Koil::find`] in this dir
-    /// It only has `/`, also on Windows (`C:/src/*.rs`), so a pattern can be written after it
-    /// It is `/` while the drives are open (see [`Koil::shows_drives`])
+    /// find, which are found again with [`Koil::find`] in this dir.
+    ///
+    /// It only has `/`, also on Windows (`C:/src/*.rs`), so a pattern can be written after it.
+    /// It is `/` while the drives are open (see [`Koil::shows_drives`]).
     pub fn location(&self) -> PathBuf {
         let dir = with_slashes(&self.current_dir);
         let Some(Pattern::Glob(pattern) | Pattern::Regex(pattern)) = &self.pattern else {
@@ -758,19 +777,21 @@ impl Koil {
         &self.settings
     }
 
-    /// Change how the listing is shown, and reopen [`Koil::current_dir`] with the new settings
+    /// Change how the listing is shown, and reopen [`Koil::current_dir`] with the new settings.
+    ///
     /// Returns a warning, if the open dir is gone and its closest parent was opened instead, or
-    /// the open pattern goes over [`Limits`] now, and its base dir was opened instead
+    /// the open pattern goes over [`Limits`] now, and its base dir was opened instead.
     pub fn set_settings(&mut self, settings: Settings) -> io::Result<Option<Warning>> {
         self.settings = settings;
         self.reopen()
     }
 
     /// The entries of the open dir or glob, with every change made so far, which user should
-    /// modify
+    /// modify.
+    ///
     /// Existing entries (dirs, then files), then new entries, each sorted as [`Settings::sort`]
-    /// says (see [`Sort`])
-    /// It never has `..`, which a frontend opens some other way
+    /// says (see [`Sort`]).
+    /// It never has `..`, which a frontend opens some other way.
     pub fn listing(&self) -> Vec<Entry> {
         self.listing_with(|_| None)
     }
@@ -779,8 +800,9 @@ impl Koil {
     /// dirs, see [`SortBy`]), a dir goes by what `dir_size` gives for its path, as koil does not
     /// count what is inside one: with [`Sort::dirs_first`] among the dirs, else among the files
     /// too. Where that is `None` (a frontend has not counted it yet), it goes after those that
-    /// have one, by how many entries it has, as all of them do in [`Koil::listing`]
-    /// It is asked for each dir once, and only when the listing is sorted by one of those
+    /// have one, by how many entries it has, as all of them do in [`Koil::listing`].
+    ///
+    /// It is asked for each dir once, and only when the listing is sorted by one of those.
     pub fn listing_with(&self, dir_size: impl Fn(&Path) -> Option<u64>) -> Vec<Entry> {
         disk::once(|| self.listing_in(&self.view(), dir_size))
     }
@@ -847,30 +869,33 @@ impl Koil {
         sorted.into_iter().map(|(entry, _)| entry).collect()
     }
 
-    /// Update the internal diff with `entries`, the listing of the open dir as user edited it
+    /// Update the internal diff with `entries`, the listing of the open dir as user edited it.
+    ///
     /// An entry of the open dir that is missing is deleted, a changed name is a rename (or a
     /// move, if it is a path in another dir), an ID written more than once is a copy, and an
-    /// entry without an ID is created, along with its parents that do not exist yet
-    /// Changes made in the listings of other dirs are kept
-    /// If any entry is invalid, nothing is changed, and every problem is returned
-    /// Returns warnings about names that can be used, but are not recommended
+    /// entry without an ID is created, along with its parents that do not exist yet.
+    /// Changes made in the listings of other dirs are kept.
+    /// If any entry is invalid, nothing is changed, and every problem is returned.
+    /// Returns warnings about names that can be used, but are not recommended.
     pub fn update(&mut self, entries: &[Entry]) -> Result<Vec<EntryWarning>, UpdateError> {
         self.atomically(|koil| koil.update_entries(entries))
     }
 
-    /// What [`Koil::update`] would return for `entries`, without changing anything
-    /// A frontend can use it to show problems while user is still editing
+    /// What [`Koil::update`] would return for `entries`, without changing anything.
+    ///
+    /// A frontend can use it to show problems while user is still editing.
     pub fn check(&self, entries: &[Entry]) -> Result<Vec<EntryWarning>, UpdateError> {
         self.clone().update_entries(entries)
     }
 
     /// [`Koil::update`] with `entries`, then use `settings`, then [`Koil::open`] `location`
-    /// (if there is one) with them, as one step: if any of it fails, nothing changes
+    /// (if there is one) with them, as one step: if any of it fails, nothing changes.
+    ///
     /// This is how a frontend reads an edited listing, and then shows what user asked for. The
     /// entries must be read with the settings they were listed with, as `update` takes every
     /// listed entry that is missing as deleted: read with [`Settings::show_hidden`] just
-    /// turned on, a listing that does not show the hidden entries yet would delete them all
-    /// Without `location`, the open dir is read again if the settings changed
+    /// turned on, a listing that does not show the hidden entries yet would delete them all.
+    /// Without `location`, the open dir is read again if the settings changed.
     pub fn update_and_open(
         &mut self,
         entries: &[Entry],
@@ -933,11 +958,12 @@ impl Koil {
         !self.diff.is_empty()
     }
 
-    /// What applying would change, one [`Change`] per action, in the order they run
+    /// What applying would change, one [`Change`] per action, in the order they run.
+    ///
     /// Unlike [`Koil::compute_actions`], a rename cycle (like swapping two names) is its
-    /// renames, not the steps through a temp path that run it
+    /// renames, not the steps through a temp path that run it.
     /// A frontend can show them to confirm, and apply only the ones user picks with
-    /// [`Koil::apply_only`], picking what each needs along with it
+    /// [`Koil::apply_only`], picking what each needs along with it.
     pub fn changes(&self) -> Vec<Change> {
         disk::once(|| self.changes_there())
     }
@@ -954,12 +980,13 @@ impl Koil {
             .collect()
     }
 
-    /// Run every change made so far on the filesystem, deleted paths are moved to the trash
-    /// Then the listing is refreshed, and the changes can be reverted with [`Koil::undo`]
+    /// Run every change made so far on the filesystem, deleted paths are moved to the trash.
+    ///
+    /// Then the listing is refreshed, and the changes can be reverted with [`Koil::undo`].
     /// If an action fails, the rest are not run, and every change that was not applied is
-    /// forgotten, the ones that were applied can still be undone
+    /// forgotten, the ones that were applied can still be undone.
     /// Nothing is deleted for good: a delete where there is no trash fails with
-    /// [`KoilError::NoTrash`] before anything runs (see [`Koil::apply_only`] for doing it)
+    /// [`KoilError::NoTrash`] before anything runs (see [`Koil::apply_only`] for doing it).
     pub fn apply(&mut self) -> Result<Report, KoilError> {
         can_move(&self.diff.clone().actions())?;
         let actions = self.compute_actions();
@@ -969,14 +996,15 @@ impl Koil {
     /// [`Koil::apply`], but only the changes in `picked` (actions of [`Koil::changes`]), and
     /// every other change stays pending, where what was applied moved it (see
     /// `Diff::after_steps`: a change inside a dir that was renamed is inside it where it is
-    /// now), under the ID of the path its file is at now
+    /// now), under the ID of the path its file is at now.
+    ///
     /// A change that needs one that is not picked is not applied either (see
     /// [`Change::needs`]): it would fail (a rename onto a path that is still taken), or do
-    /// what was not picked (create the new dir it goes into)
+    /// what was not picked (create the new dir it goes into).
     /// A delete where there is no trash to move it to (see [`Action::deletes_for_good`])
     /// deletes it for good if its path is in `for_good`, what user said may be (its undo step
-    /// is then [`Undo::Lost`]), else nothing runs ([`KoilError::NoTrash`])
-    /// If an action fails, the rest are not run, and stay pending too
+    /// is then [`Undo::Lost`]), else nothing runs ([`KoilError::NoTrash`]).
+    /// If an action fails, the rest are not run, and stay pending too.
     pub fn apply_only(
         &mut self,
         picked: &[Action],
@@ -994,8 +1022,9 @@ impl Koil {
     /// Take the changes in `picked` (actions of [`Koil::changes`]) back, as if user never made
     /// them, without changing anything on disk, and with them every change that needs one
     /// (see [`Change::needs`]), which could not be applied without it; the others stay
-    /// pending. The open dir is read again, so its listing shows the entries as they are
-    /// `changes` in the [`Report`] is how many were taken back
+    /// pending. The open dir is read again, so its listing shows the entries as they are.
+    ///
+    /// `changes` in the [`Report`] is how many were taken back.
     pub fn discard_only(&mut self, picked: &[Action]) -> io::Result<Report> {
         let picked: HashSet<&Action> = picked.iter().collect();
         let discarded: Vec<Action> = (self.pick(|a| !picked.contains(a)).into_iter())
@@ -1021,10 +1050,11 @@ impl Koil {
 
     /// What [`Koil::create_now`] would run to make the new files, dirs or copies at `paths`:
     /// their creates and copies, after the creates of the new dirs they are in, and the copies
-    /// of a dir they go in (which copy it as it is on disk, see [`Koil::copies_of`]), in order
+    /// of a dir they go in (which copy it as it is on disk, see [`Koil::copies_of`]), in order.
+    ///
     /// Fails with [`KoilError::NotNew`] if the changes do not create or copy to one of `paths`,
     /// and with [`KoilError::NeedsChanges`] if one needs changes that are not creates or copies
-    /// (see [`Change::needs`]), like the rename that moves away what is at its path now
+    /// (see [`Change::needs`]), like the rename that moves away what is at its path now.
     pub fn create_steps(&self, paths: &[impl AsRef<Path>]) -> Result<Vec<Action>, KoilError> {
         let (actions, needs): (Vec<Action>, Vec<Vec<usize>>) = (self.changes().into_iter())
             .map(|c| (c.action, c.needs))
@@ -1071,10 +1101,11 @@ impl Koil {
 
     /// Make the new files, dirs or copies at `paths` on disk now, with the new dirs they are in
     /// (see [`Koil::create_steps`]), rather than when the changes are applied, so a frontend
-    /// can open a new file to write in it, or a copy to change it apart from what it copies
+    /// can open a new file to write in it, or a copy to change it apart from what it copies.
+    ///
     /// Like [`Koil::apply_only`], every other change stays pending. The open dir is read
     /// again, so its listing shows what was made as on disk (with an ID, a copy's own), and it
-    /// can be reverted with [`Koil::undo`], like an apply
+    /// can be reverted with [`Koil::undo`], like an apply.
     pub fn create_now(&mut self, paths: &[impl AsRef<Path>]) -> Result<Report, KoilError> {
         let actions = self.create_steps(paths)?;
         // two dirs copied into each other are a cycle
@@ -1084,13 +1115,14 @@ impl Koil {
 
     /// What [`Koil::delete_now`] would run to delete what is at `paths` (as [`Koil::path_of`]
     /// gives them): a delete each, in their order, but none for what is in a dir that another
-    /// deletes
+    /// deletes.
+    ///
     /// Fails with [`KoilError::TakenFrom`] if a change copies one of them, or something in it,
     /// to somewhere else, or moves something out of it: once it is gone, that could not be
     /// applied, and what user took out of a dir would be gone with it. Not if one of them is
-    /// renamed itself, which its delete takes the place of
+    /// renamed itself, which its delete takes the place of.
     /// Fails too for what is never meant: the home dir, or a dir it is in
-    /// ([`KoilError::HasHome`]), and a disk ([`KoilError::IsDisk`])
+    /// ([`KoilError::HasHome`]), and a disk ([`KoilError::IsDisk`]).
     pub fn delete_steps(&self, paths: &[impl AsRef<Path>]) -> Result<Vec<Action>, KoilError> {
         let given: HashSet<&Path> = paths.iter().map(AsRef::as_ref).collect();
         let goes = |path: &Path| path.ancestors().any(|dir| given.contains(dir));
@@ -1134,12 +1166,13 @@ impl Koil {
 
     /// Delete what is at `paths` on disk for good now (see [`Koil::delete_steps`]), rather than
     /// move it to the trash when the changes are applied: also where there is a trash, so a
-    /// frontend calls it only once user said so
+    /// frontend calls it only once user said so.
+    ///
     /// Every change stays pending, but those to what is gone, and the listing stays as it is: the
     /// next [`Koil::sync`] shows what is gone, keeping what user edits, as it does when another
-    /// program deleted it, but without a conflict for what user did to it
+    /// program deleted it, but without a conflict for what user did to it.
     /// It is in [`Koil::history`], but can not be undone ([`Undo::Lost`]). If something can not be
-    /// deleted, the rest is not either
+    /// deleted, the rest is not either.
     pub fn delete_now(&mut self, paths: &[impl AsRef<Path>]) -> Result<Report, KoilError> {
         let steps = self.delete_steps(paths)?;
         let (were_dirs, result) = self.run(&steps, &ForGood::Always);
@@ -1157,18 +1190,20 @@ impl Koil {
     }
 
     /// What applying copies to `path`, if it does: `path` is written with the ID of a file (or
-    /// dir) that stays where it is, or is renamed to another of its paths
+    /// dir) that stays where it is, or is renamed to another of its paths.
+    ///
     /// A frontend opens it only once it is copied (with [`Koil::create_now`]), as a new file,
-    /// rather than open the file it copies: what it changes there, the copy would get too
+    /// rather than open the file it copies: what it changes there, the copy would get too.
     pub fn copied_from(&self, path: &Path) -> Option<PathBuf> {
         self.diff.copied_from(path).map(Path::to_path_buf)
     }
 
     /// Where applying copies `path`, or a dir it is in, sorted: a copy is of what is on disk
     /// when it is made, so a frontend makes these copies first (with [`Koil::create_now`])
-    /// before it lets user change the file at `path`, or they would get what user changes
+    /// before it lets user change the file at `path`, or they would get what user changes.
+    ///
     /// Applying copies a dir before the changes inside it, so what the changes do inside a dir,
-    /// the copies of it never get
+    /// the copies of it never get.
     pub fn copies_of(&self, path: &Path) -> Vec<PathBuf> {
         let actions = self.diff.clone().actions().into_iter();
         let mut copies: Vec<PathBuf> = actions
@@ -1182,10 +1217,11 @@ impl Koil {
     }
 
     /// Runs `run`, and calls `record` right before and after each step that an apply, a
-    /// [`Koil::create_now`] or an undo in it runs, on the thread it runs on
+    /// [`Koil::create_now`] or an undo in it runs, on the thread it runs on.
+    ///
     /// A frontend keeps each in a file, as [`Koil::history`] has them only once all of it ran,
     /// and if it is killed before that, what was done could not be undone; then
-    /// [`Ran::recover`] gives the history they make
+    /// [`Ran::recover`] gives the history they make.
     pub fn recording<T>(
         &mut self,
         record: impl Fn(&Ran) + Send + Sync + 'static,
@@ -1197,25 +1233,28 @@ impl Koil {
         result
     }
 
-    /// The steps that [`Koil::undo`] would run to revert the last apply, in order
-    /// `None` if there is nothing to undo
-    /// Fails if there are changes that are not applied, since undo would make them wrong
+    /// The steps that [`Koil::undo`] would run to revert the last apply, in order.
+    ///
+    /// `None` if there is nothing to undo.
+    /// Fails if there are changes that are not applied, since undo would make them wrong.
     pub fn undo_steps(&self) -> Result<Option<&[Undo]>, KoilError> {
         self.check_nothing_pending()?;
         Ok(self.undo.last().map(|applied| applied.steps.as_slice()))
     }
 
     /// Revert the last apply, deleted paths come back from the trash, and created paths are
-    /// moved to the trash
-    /// See [`Koil::undo_only`], which this is with only the last apply
+    /// moved to the trash.
+    ///
+    /// See [`Koil::undo_only`], which this is with only the last apply.
     pub fn undo(&mut self) -> Result<Report, KoilError> {
         self.check_nothing_pending()?;
         let last = self.undo.last().cloned().ok_or(KoilError::NothingToUndo)?;
         self.undo_only(&[last], &[])
     }
 
-    /// Every apply (and [`Koil::create_now`]) that can still be reverted, the last one last
-    /// A frontend can keep them across sessions with [`Koil::set_history`]
+    /// Every apply (and [`Koil::create_now`]) that can still be reverted, the last one last.
+    ///
+    /// A frontend can keep them across sessions with [`Koil::set_history`].
     pub fn history(&self) -> &[Applied] {
         &self.undo
     }
@@ -1228,8 +1267,9 @@ impl Koil {
 
     /// [`Koil::history`], each with the newer applies it can not be undone without, and why it
     /// can not be undone now, if it can not (see [`Undoable`]), for a frontend to pick from
-    /// for [`Koil::undo_only`]
-    /// Fails if there are changes that are not applied, since undo would make them wrong
+    /// for [`Koil::undo_only`].
+    ///
+    /// Fails if there are changes that are not applied, since undo would make them wrong.
     pub fn undoable(&self) -> Result<Vec<Undoable>, KoilError> {
         self.check_nothing_pending()?;
         let step_needs = self.step_needs();
@@ -1297,17 +1337,18 @@ impl Koil {
 
     /// Revert the applies of [`Koil::history`] in `picked`, newest first: deleted paths come
     /// back from the trash, and created paths are moved to the trash. Then the listing is
-    /// refreshed
+    /// refreshed.
+    ///
     /// An apply that needs one that is not picked (see [`Undoable::needs`]) is not undone
-    /// either, nor are the ones not in the history anymore
+    /// either, nor are the ones not in the history anymore.
     /// Nothing is undone if a step can not run, as far as can be told before running them
     /// ([`KoilError::UndoBlocked`]), and if a step fails anyway, the ones not run yet stay, so
-    /// they can be undone later
+    /// they can be undone later.
     /// What a step trashes where there is no trash to move it to (see
     /// [`Undo::deletes_for_good`]) is deleted for good if it is in `for_good`, what user said
     /// may be, else nothing is undone ([`Blocked::NoTrash`]); [`Koil::undoable`] does not
-    /// count that as blocked, for a frontend to ask
-    /// Fails if there are changes that are not applied, since undo would make them wrong
+    /// count that as blocked, for a frontend to ask.
+    /// Fails if there are changes that are not applied, since undo would make them wrong.
     pub fn undo_only(
         &mut self,
         picked: &[Applied],
@@ -1336,13 +1377,14 @@ impl Koil {
     /// with the indexes of its steps to revert (see [`Undoable::steps`]), which run newest
     /// apply first, and in their order in an apply. An apply keeps its steps that are not
     /// reverted, to undo later, and is out of the history once it has none. Then the listing
-    /// is refreshed
+    /// is refreshed.
+    ///
     /// A step that needs one that is not picked (see [`UndoableStep::needs`]) is not undone
-    /// either, nor are those of an apply not in the history anymore
+    /// either, nor are those of an apply not in the history anymore.
     /// Like [`Koil::undo_only`], nothing is undone if a step can not run
     /// ([`KoilError::UndoBlocked`]), and if a step fails anyway, the ones not run yet stay,
-    /// and what has no trash to go to is deleted for good only if it is in `for_good`
-    /// Fails if there are changes that are not applied, since undo would make them wrong
+    /// and what has no trash to go to is deleted for good only if it is in `for_good`.
+    /// Fails if there are changes that are not applied, since undo would make them wrong.
     pub fn undo_some(
         &mut self,
         picked: &[(Applied, Vec<usize>)],
@@ -1402,16 +1444,17 @@ impl Koil {
     /// have the changes in `pending` pending, in place of those pending now, as if it never
     /// ran: given what [`Koil::pending`] gave right before [`Koil::apply_only`], what it
     /// applied is pending again, with what it left, which a frontend's undo of the apply it
-    /// just made does. Then the open dir is read again
+    /// just made does. Then the open dir is read again.
+    ///
     /// Unlike [`Koil::undo_only`], it runs while changes are pending, which `pending` takes
     /// the place of. It fails with [`KoilError::AppliedSince`] if `applied` is not the last
     /// apply (`pending` would have what was applied since pending again), and like
     /// [`Koil::undo_only`], nothing changes if a step can not run
     /// ([`KoilError::UndoBlocked`]); if a step fails anyway, the steps that did not run stay
     /// in the history, and so do the changes pending now, where the steps that ran moved them
-    /// (see `Diff::after_undo`), as `pending` is not what is on disk then
+    /// (see `Diff::after_undo`), as `pending` is not what is on disk then.
     /// What has no trash to go to is deleted for good only if it is in `for_good`, as
-    /// [`Koil::undo_only`] does
+    /// [`Koil::undo_only`] does.
     pub fn unapply(
         &mut self,
         applied: &Applied,
@@ -1446,9 +1489,10 @@ impl Koil {
         })
     }
 
-    /// Forget every change, and reopen [`Koil::current_dir`] from the filesystem
-    /// Use this after the actions were applied, so the listing shows what is on disk now
-    /// IDs are kept, so an ID never starts pointing to a different path
+    /// Forget every change, and reopen [`Koil::current_dir`] from the filesystem.
+    ///
+    /// Use this after the actions were applied, so the listing shows what is on disk now.
+    /// IDs are kept, so an ID never starts pointing to a different path.
     pub fn refresh(&mut self) -> io::Result<Option<Warning>> {
         self.forget_elsewhere();
         self.diff = Diff::default();
@@ -1466,8 +1510,9 @@ impl Koil {
         serde_json::from_str(state)
     }
 
-    /// The path that `id` pointed to when koil first saw it, `None` if the ID is not known
-    /// It stays the same until the changes are applied, even if the entry was renamed
+    /// The path that `id` pointed to when koil first saw it, `None` if the ID is not known.
+    ///
+    /// It stays the same until the changes are applied, even if the entry was renamed.
     pub fn path_of(&self, id: Id) -> Option<&Path> {
         self.ids.get(self.index_of(id)?).map(PathBuf::as_path)
     }
@@ -1485,18 +1530,20 @@ impl Koil {
 
     /// The ID of each of `paths` (absolute), a new one for a path koil has not seen in any dir
     /// it opened: a frontend writes it in a listing to copy there what no listing showed, like
-    /// what it unpacked from an archive
+    /// what it unpacked from an archive.
+    ///
     /// What is at the path must be there by the time [`Koil::update`] reads it, which copies
     /// it, and leaves it where it is, as it does an entry of another dir ([`Id::moving`] makes
-    /// one that moves it)
+    /// one that moves it).
     pub fn ids_for(&mut self, paths: Vec<PathBuf>) -> Vec<Id> {
         self.indexes_of(paths).into_iter().map(to_id).collect()
     }
 
     /// `path` relative to [`Koil::current_dir`], only with `/` (see [`with_slashes`]), like
-    /// the names in the listing, `None` if it is not inside it
+    /// the names in the listing, `None` if it is not inside it.
+    ///
     /// In the drives (see [`Koil::shows_drives`]), it is its drive's name and the rest of it
-    /// (`C:/x`), or for a drive's root its name (`C:`), `None` if it is not on a drive
+    /// (`C:/x`), or for a drive's root its name (`C:`), `None` if it is not on a drive.
     pub fn relative(&self, path: &Path) -> Option<PathBuf> {
         if self.shows_drives() {
             return drive_name(path);
@@ -1507,8 +1554,9 @@ impl Koil {
 
     /// Whether applying would change `entry`, as it is written in a listing of the open dir:
     /// it is new, or not at the path of its ID, so it is renamed, copied, or moved here from
-    /// another dir
-    /// A frontend can use it to mark the entries that are not on disk as they are written
+    /// another dir.
+    ///
+    /// A frontend can use it to mark the entries that are not on disk as they are written.
     pub fn is_pending(&self, entry: &Entry) -> bool {
         match entry.id {
             None => true,
@@ -2747,11 +2795,12 @@ fn relative_path(name: &Path) -> Option<PathBuf> {
 
 /// `path` with `/` instead of `\` on Windows, where both are separators, as users write it:
 /// koil gives every path it shows that way (names, [`Koil::location`], and the paths in its
-/// messages), and a frontend should show the others like that too
+/// messages), and a frontend should show the others like that too.
+///
 /// Without the `\\?\` that a dir's path starts with where Windows would read a name in it as another
 /// (`x.`, `aux`), or it is too long without: koil reads it back as that dir (see
-/// [`Koil::read_location`])
-/// Not if it is not Unicode, or of a volume that has no other name (`\\?\Volume{…}`)
+/// [`Koil::read_location`]).
+/// Not if it is not Unicode, or of a volume that has no other name (`\\?\Volume{…}`).
 pub fn with_slashes(path: &Path) -> PathBuf {
     let Some(text) = path.to_str().filter(|_| cfg!(windows)) else {
         return path.to_path_buf();

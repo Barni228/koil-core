@@ -36,9 +36,9 @@ pub struct SoFar {
     /// How many changes were made, of how many
     pub done: usize,
     pub total: usize,
-    /// How many bytes were copied, of how many: what is copied, or moved to another volume
+    /// How many bytes were copied, of how many: what is copied, or moved to another volume.
     /// It can be more than there were to copy, as what is copied can grow, or be where nothing
-    /// was yet when that was counted
+    /// was yet when that was counted.
     pub copied: u64,
     pub to_copy: u64,
     /// How many files, dirs and links were deleted for good, where there is no trash
@@ -49,9 +49,11 @@ impl Progress {
     /// Have what runs stop as soon as it can: what it is copying is removed again, so each
     /// change is made whole, or not at all, and the ones made stay, and can be undone. It then
     /// fails with [`KoilError::ApplyStopped`](crate::KoilError::ApplyStopped) or
-    /// [`KoilError::UndoStopped`](crate::KoilError::UndoStopped), but if all of it was done by then
+    /// [`KoilError::UndoStopped`](crate::KoilError::UndoStopped), but if all of it was done by
+    /// then.
+    ///
     /// Only what is deleted for good is left as it is then, a part of a dir gone, as stopping
-    /// is what keeps the rest
+    /// is what keeps the rest.
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);
     }
@@ -61,6 +63,7 @@ impl Progress {
         self.stop.load(Relaxed)
     }
 
+    /// How far it is now
     pub fn so_far(&self) -> SoFar {
         SoFar {
             done: self.done.load(Relaxed),
@@ -265,9 +268,10 @@ pub(crate) fn temps<'a>(
 
 impl Koil {
     /// Runs `run`, and has an apply, a [`Koil::create_now`] or an undo in it tell `progress` how
-    /// far it is, and stop once it says so (see [`Progress::stop`])
+    /// far it is, and stop once it says so (see [`Progress::stop`]).
+    ///
     /// A frontend runs it on a thread of its own, and shows [`Progress::so_far`] meanwhile. What
-    /// there is to copy is counted before anything runs, which takes a moment for a big dir
+    /// there is to copy is counted before anything runs, which takes a moment for a big dir.
     pub fn with_progress<T>(
         &mut self,
         progress: Arc<Progress>,

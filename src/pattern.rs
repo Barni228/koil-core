@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// How much opening a pattern can read, so one that matches too much (like `.*` in a home dir)
-/// stops early, instead of reading every path, and the listing stays short enough to edit
-/// A plain dir has no limits
+/// stops early, instead of reading every path, and the listing stays short enough to edit.
+///
+/// A plain dir has no limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Limits {
@@ -60,30 +61,31 @@ impl Limits {
     }
 }
 
-/// A pattern of the paths to show, relative to [`Koil::current_dir`]
-/// It shows every file and dir that matches it, a dir is matched with a `/` after its path
+/// A pattern of the paths to show, relative to [`Koil::current_dir`].
+///
+/// It shows every file and dir that matches it, a dir is matched with a `/` after its path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pattern {
     /// Like `**/*.rs`, where `*` never matches `/`, and `\*` is a `*` (also on Windows, where
-    /// a pattern's parts are split only at `/`)
+    /// a pattern's parts are split only at `/`).
     /// Case is ignored unless it has an uppercase letter, like vim's `smartcase`: `*readme*`
-    /// matches `README.md`, and `*README*` does not match `readme.md`
+    /// matches `README.md`, and `*README*` does not match `readme.md`.
     Glob(String),
-    /// Like `src/.*\.rs`, which must match the whole path
-    /// `,` means any character except `/` (like `.`, but within one dir), and `\,` is a `,`
-    /// It can look around and back, like `,*(?<!\.min)\.js` or `(,+)-\1` (see `fancy-regex`)
+    /// Like `src/.*\.rs`, which must match the whole path.
+    /// `,` means any character except `/` (like `.`, but within one dir), and `\,` is a `,`.
+    /// It can look around and back, like `,*(?<!\.min)\.js` or `(,+)-\1` (see `fancy-regex`).
     /// Case is ignored as for a glob, unless it says itself (`(?-i)`, `(?i)`); the letters of
-    /// an escape (`\S`, `\p{Lu}`) and of a group's name are not uppercase ones
+    /// an escape (`\S`, `\p{Lu}`) and of a group's name are not uppercase ones.
     Regex(String),
-    /// Words to find files and dirs by, like `koil list -target` (see [`Koil::find`])
+    /// Words to find files and dirs by, like `koil list -target` (see [`Koil::find`]).
     /// The last word is in the name, the others before it, in the name or in the dirs it is
     /// in. A word with a `*` is the whole name (`*.rs`), one that ends with a `/` is in the
     /// name of a dir, and one that starts with a `/` starts a name. A word after a `-` is a
     /// whole name to leave out, with what is in it. A `"` quotes, so `"my file"` is one word,
-    /// and `"-x"` is not left out
+    /// and `"-x"` is not left out.
     /// Case is ignored as for a glob. A hidden entry that a word starting with a `.` finds
     /// (`.gitignore`) is shown even while hidden entries are not. The best are first, see
-    /// [`SortBy::Match`](crate::SortBy::Match)
+    /// [`SortBy::Match`](crate::SortBy::Match).
     Find(String),
 }
 
@@ -96,8 +98,9 @@ impl Pattern {
     }
 
     /// The regex that matches what its words find, without what is in the names in `skip` (see
-    /// [`Settings::find_skip`]), `None` for another kind
-    /// A frontend can write it in a location in place of them, for what words can not say
+    /// [`Settings::find_skip`]), `None` for another kind.
+    ///
+    /// A frontend can write it in a location in place of them, for what words can not say.
     pub fn to_regex(&self, skip: &[String]) -> Option<String> {
         self.find().map(|find| find.skipping(skip).regex())
     }
@@ -1255,8 +1258,9 @@ impl<K> Drop for Handed<'_, K> {
 impl Koil {
     /// The user's `Library` dir on macOS, if the open pattern could match something inside it,
     /// but does not search it: it is opened above it (`~/**/*.txt`), hidden entries are not
-    /// shown (see [`Settings::show_hidden`]), and it does not name it (`~/Lib*/*`)
-    /// A frontend can say so, as what is missing from the listing may be there
+    /// shown (see [`Settings::show_hidden`]), and it does not name it (`~/Lib*/*`).
+    ///
+    /// A frontend can say so, as what is missing from the listing may be there.
     pub fn not_searched(&self) -> Option<PathBuf> {
         let library = self.left_out().library?;
         let enters = library.walks(&library.path, true).1;

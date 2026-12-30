@@ -160,9 +160,10 @@ fn rule_in(_dir: &Path) -> Rule {
     Rule::Exact
 }
 
-/// `text` with each accent in one character with its letter, as a keyboard types it (NFC)
+/// `text` with each accent in one character with its letter, as a keyboard types it (NFC).
+///
 /// What user looks for and the names it is looked for in are matched so, as macOS' apps write a
-/// name with them apart (NFD), which looks the same; a frontend that matches names itself can too
+/// name with them apart (NFD), which looks the same; a frontend that matches names itself can too.
 pub fn composed(text: &str) -> Cow<'_, str> {
     // most names are, and nothing is made for them
     match text.is_ascii() || unicode_normalization::is_nfc(text) {
