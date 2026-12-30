@@ -12,7 +12,7 @@ use crate::sync::Seen;
 use crate::{Entry, Koil, Limits, OpenError, OverLimit, Place, Preview, Settings};
 use ignore::DirEntry;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -268,6 +268,7 @@ impl Koil {
             elsewhere: Vec::new(),
             taken_out: Diff::default(),
             deleted_now: HashSet::new(),
+            put_back: BTreeSet::new(),
             undo: Vec::new(),
             seen: HashMap::new(),
             dirs_seen: Vec::new(),

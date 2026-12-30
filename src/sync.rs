@@ -571,6 +571,19 @@ impl Koil {
                 }
             }
         }
+        // what `delete_now` left where it was, which user took from there, or the next update would
+        // delete it
+        for index in std::mem::take(&mut self.put_back) {
+            let id = to_id(index);
+            let is_added = |edit: &Edit| matches!(edit, Edit::Add(e) if e.id == Some(id));
+            if self.current_listing.contains(&index)
+                && !written.contains_key(&index)
+                && !edits.iter().any(is_added)
+                && on_disk(&self.ids[index])
+            {
+                edits.push(Edit::Add(self.entry_on_disk(index)));
+            }
+        }
 
         // an edit that puts something at a path user wrote for another entry
         let mut wrote: HashMap<PathBuf, Vec<&Entry>> = HashMap::new();

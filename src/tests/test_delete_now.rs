@@ -274,3 +274,62 @@ fn test_stop_delete_now() {
     assert_eq!(left, snapshot(temp.path()));
     assert_eq!(1, koil.history().len());
 }
+
+/// What was to go in a dir that is deleted stays where it is, and the next sync lists it there
+/// again, or the next update would delete it: it is not gone with the dir
+#[test]
+fn test_delete_now_where_something_goes() {
+    for moving in [true, false] {
+        let temp = test_temp_dir();
+        let mut koil = temp_koil(&temp);
+        let [a, b] = ["a", "b"].map(|name| id(&koil, name));
+        if !moving {
+            // as user cuts it
+            koil.update(&[keep(&koil, "b"), keep(&koil, "dir/")])
+                .unwrap();
+        }
+        koil.open("dir").unwrap();
+        let mut entries = koil.listing();
+        entries.push(with_id(if moving { a.moving() } else { a }, "a"));
+        koil.update(&entries).unwrap();
+        koil.open(temp.path()).unwrap();
+        let entries = koil.listing();
+        assert_eq!(vec![keep(&koil, "dir/"), with_id(b, "b")], entries);
+
+        koil.delete_now(&paths(&koil, &["dir"])).unwrap();
+        assert!(!koil.has_changes());
+        let synced = koil.sync(&entries).unwrap();
+        let edits = vec![Edit::Remove(entries[0].clone()), Edit::Add(with_id(a, "a"))];
+        assert_eq!(edits, synced.edits);
+        assert!(synced.conflicts.is_empty(), "{:?}", synced.conflicts);
+        koil.update(&[with_id(a, "a"), with_id(b, "b")]).unwrap();
+        assert!(!koil.has_changes());
+        // only once
+        assert_eq!(Synced::default(), koil.sync(&koil.listing()).unwrap());
+    }
+}
+
+/// Where something else takes its place, that still can: it is deleted, as it is in a new dir that
+/// user deletes
+#[test]
+fn test_delete_now_where_something_goes_whose_place_is_taken() {
+    let temp = test_temp_dir();
+    let mut koil = temp_koil(&temp);
+    let [a, b] = ["a", "b"].map(|name| id(&koil, name));
+    koil.open("dir").unwrap();
+    let mut entries = koil.listing();
+    entries.push(with_id(a.moving(), "a"));
+    koil.update(&entries).unwrap();
+    koil.open(temp.path()).unwrap();
+    let entries = [keep(&koil, "dir/"), with_id(b, "a")];
+    koil.update(&entries).unwrap();
+
+    let [dir, a, b] = ["dir", "a", "b"].map(|name| koil.current_dir().join(name));
+    koil.delete_now(&[&dir]).unwrap();
+    let left = vec![Action::DeleteFile(a.clone()), Action::Rename(b, a)];
+    assert_eq!(left, koil.compute_actions());
+    let synced = koil.sync(&entries).unwrap();
+    assert_eq!(vec![Edit::Remove(entries[0].clone())], synced.edits);
+    koil.apply().unwrap();
+    assert_eq!(tree(&[("a", Some("b"))]), snapshot(temp.path()));
+}

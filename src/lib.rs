@@ -522,6 +522,12 @@ pub struct Koil {
 
     #[builder(default, setter(skip))]
     #[serde(skip)]
+    /// The IDs of the open dir that stay in it since [`Koil::delete_now`] deleted where they were
+    /// to go, which the next [`Koil::sync`] has listed again
+    put_back: BTreeSet<usize>,
+
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
     /// What stops reading the open dir, while [`Koil::until`] reads it
     stop: Option<Arc<AtomicBool>>,
 
@@ -1170,7 +1176,8 @@ impl Koil {
     ///
     /// Every change stays pending, but those to what is gone, and the listing stays as it is: the
     /// next [`Koil::sync`] shows what is gone, keeping what user edits, as it does when another
-    /// program deleted it, but without a conflict for what user did to it.
+    /// program deleted it, but without a conflict for what user did to it, and shows what was to
+    /// go in a dir that is gone where it is again.
     /// It is in [`Koil::history`], but can not be undone ([`Undo::Lost`]). If something can not be
     /// deleted, the rest is not either.
     pub fn delete_now(&mut self, paths: &[impl AsRef<Path>]) -> Result<Report, KoilError> {
@@ -1178,10 +1185,18 @@ impl Koil {
         let (were_dirs, result) = self.run(&steps, &ForGood::Always);
         self.deleted_now
             .extend(steps.iter().filter_map(Action::removes).map(PathBuf::from));
+        let changed: Vec<usize> = self.diff.with_id.keys().copied().collect();
         for diff in self.diffs_mut() {
             // only those that ran
             diff.after_steps(steps.iter().zip(were_dirs.iter().copied()));
         }
+        let stays = |index: &usize| {
+            !self.diff.with_id.contains_key(index)
+                && self.current_listing.contains(index)
+                && on_disk(&self.ids[*index])
+        };
+        let put_back: Vec<usize> = changed.into_iter().filter(stays).collect();
+        self.put_back.extend(put_back);
         result?;
         Ok(Report {
             changes: steps.len(),

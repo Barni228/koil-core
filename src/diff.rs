@@ -345,6 +345,7 @@ impl Diff {
     /// a file, which has nothing inside: it goes in the new dir made there
     pub fn after_steps<'a>(&mut self, steps: impl IntoIterator<Item = (&'a Action, bool)>) {
         let mut paths = Paths::of(self);
+        let mut back = Vec::new();
         // the temp paths copies were made at first, by the IDs they copy, to go where they go
         let mut temps: HashMap<&Path, usize> = HashMap::new();
         for (step, is_dir) in steps {
@@ -354,7 +355,7 @@ impl Diff {
                     paths.remove(path, At::New);
                 }
                 Action::DeleteFile(path) | Action::DeleteDir(path) => {
-                    self.deleted(path, is_dir, &mut paths);
+                    self.deleted(path, is_dir, &mut paths, &mut back);
                 }
                 Action::Copy(from, to) => {
                     if let Some(index) = paths.id_at(from)
@@ -371,6 +372,7 @@ impl Diff {
                 },
             }
         }
+        self.stay(&back);
         self.with_id.retain(|_, change| !unchanged(change));
         self.tidy();
     }
@@ -381,9 +383,10 @@ impl Diff {
     /// the rest follows what they moved; a path they restored is not new anymore
     pub fn after_undo<'a>(&mut self, steps: impl IntoIterator<Item = (&'a Undo, bool)>) {
         let mut paths = Paths::of(self);
+        let mut back = Vec::new();
         for (step, is_dir) in steps {
             match step {
-                Undo::Trash(path) => self.deleted(path, is_dir, &mut paths),
+                Undo::Trash(path) => self.deleted(path, is_dir, &mut paths, &mut back),
                 Undo::Restore(trashed) => {
                     self.without_id.remove(&trashed.original);
                     paths.remove(&trashed.original, At::New);
@@ -393,6 +396,7 @@ impl Diff {
                 Undo::Lost(_) => {}
             }
         }
+        self.stay(&back);
         self.with_id.retain(|_, change| !unchanged(change));
         self.tidy();
     }
@@ -411,8 +415,9 @@ impl Diff {
 
     /// What is left once `path` is deleted: what was inside it (if `is_dir`) went to the trash
     /// with it, and a path written inside it would make a new dir there, so what is put there is
-    /// left where it is (as the trash has what applying it all would put there)
-    fn deleted(&mut self, path: &Path, is_dir: bool, paths: &mut Paths) {
+    /// left where it is (as the trash has what applying it all would put there): what was only
+    /// put there goes in `back`, for [`Diff::stay`]
+    fn deleted(&mut self, path: &Path, is_dir: bool, paths: &mut Paths, back: &mut Vec<usize>) {
         for (at, what) in paths.take(path, is_dir) {
             match what {
                 At::Before(index) => {
@@ -431,10 +436,8 @@ impl Diff {
                 At::After(index) => {
                     self.drop_after(index, &at, paths);
                     let left = self.with_id.get(&index);
-                    if left.is_some_and(|(_, afters)| afters.is_empty())
-                        && let Some((before, _)) = self.with_id.remove(&index)
-                    {
-                        paths.remove(&before, At::Before(index));
+                    if left.is_some_and(|(_, afters)| afters.is_empty()) {
+                        back.push(index);
                     }
                 }
                 At::New => {
