@@ -74,6 +74,8 @@ cargo clippy --all-targets
 cargo fmt
 ```
 
+CI also checks that it builds with the `rust-version` of `Cargo.toml` (its `msrv` job, for each OS), which README.md says too: change all three together.
+
 docs.rs joins the lines of a doc comment, so one of a public item that has more than one sentence ends each with a `.`, also where a new line starts, and has an empty line after the first, which is what lists of items show. One sentence alone, and what is not public, needs none.
 
 ## Architecture

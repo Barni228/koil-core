@@ -28,3 +28,20 @@ jobs:
           New-SmbShare -Name koil-share -Path C:\koil-share -FullAccess Everyone | Out-Null
           "KOIL_TEST_SHARE=\\localhost\koil-share" >> $env:GITHUB_ENV
       - run: cargo test --locked
+
+  # `rust-version` in Cargo.toml, which README.md says too: change all three together
+  msrv:
+    name: Check (Rust 1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: x86_64-pc-windows-msvc, aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # each OS has code and dependencies of its own; checking links nothing, so Linux does for all
+      - run: >
+          cargo check --locked
+          --target x86_64-unknown-linux-gnu
+          --target x86_64-pc-windows-msvc
+          --target aarch64-apple-darwin
