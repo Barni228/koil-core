@@ -200,6 +200,15 @@ fn test_find_without() {
     assert_eq!(names, ["bob/"]);
 }
 
+/// A `*` after a `/` is what is in the dir, not the dir itself
+#[test]
+fn test_find_in_a_dir() {
+    let (_tmp, root) = dir_with(&["src/lib/x", "src/y", "y"]);
+    assert_eq!(found(&root, "src/*"), ["src/lib/", "src/y"]);
+    assert_eq!(found(&root, "y -src/*"), ["y"]);
+    assert_eq!(found(&root, "src -src/*"), ["src/"]);
+}
+
 #[test]
 fn test_find_smart_case() {
     let (_tmp, root) = dir_with(&["a/README.md", "b/readme.md", "c/ÉTÉ"]);

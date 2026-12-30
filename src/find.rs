@@ -53,7 +53,12 @@ impl Word {
     /// still does if it has none
     fn regex(&self, strict: bool) -> String {
         let pieces: Vec<String> = (self.pieces.iter()).map(|p| escape_regex(p)).collect();
-        let text = pieces.join(",*");
+        let mut text = pieces.join(",*");
+        // `src/*` is what is in `src`, not the dir itself, whose path ends with a `/`
+        if text.ends_with("/,*") {
+            text.pop();
+            text.push('+');
+        }
         match strict && self.ignores_case() {
             true => format!("(?i:{text})"),
             false => text,
