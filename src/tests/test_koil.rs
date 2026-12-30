@@ -2590,6 +2590,39 @@ fn test_glob_in_new_dir() {
     assert_eq!(vec![without_id("A")], koil.listing());
 }
 
+/// The base dir is not in the listing of a pattern, also when it is new, or changed in the one it is
+/// in
+#[test]
+fn test_pattern_without_its_base() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("dir")).unwrap();
+    fs::write(temp.path().join("dir/a"), "").unwrap();
+    for (regex, pattern) in [(false, "**/*"), (false, "**"), (true, ".*"), (true, ".*/?")] {
+        let mut koil = Koil::builder()
+            .settings(Settings {
+                regex,
+                ..Settings::default()
+            })
+            .build();
+        koil.open(temp.path()).unwrap();
+        // `dir` is deleted, and `new` is made
+        koil.update(&[without_id("new/")]).unwrap();
+        let changes = koil.changes();
+        assert_eq!(2, changes.len());
+        for base in ["new", "dir"] {
+            koil.open(temp.path().join(base).join(pattern)).unwrap();
+            let entries = koil.listing();
+            let names: Vec<&Path> = entries.iter().map(|e| e.name.as_path()).collect();
+            assert!(
+                !names.contains(&Path::new("")),
+                "{base} {pattern}: {names:?}"
+            );
+            koil.update(&entries).unwrap();
+            assert_eq!(changes, koil.changes(), "{base} {pattern}");
+        }
+    }
+}
+
 #[test]
 fn test_glob_missing_base() {
     let mut koil = test_koil();

@@ -190,9 +190,10 @@ impl View {
         match &self.matcher {
             None if is_drives(&self.base) => Ok(is_drive_root(path)),
             None => Ok(path.parent() == Some(&self.base)),
+            // not the base dir itself, whose path is empty, and a `/`, which `**/*` matches
             Some(matcher) => match path.strip_prefix(&self.base) {
-                Ok(path) => matcher.is_match(path, is_dir),
-                Err(_) => Ok(false),
+                Ok(path) if !path.as_os_str().is_empty() => matcher.is_match(path, is_dir),
+                _ => Ok(false),
             },
         }
     }
