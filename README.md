@@ -11,6 +11,14 @@ confirms. Deleted paths go to the system trash, and every apply can be undone.
 The library takes and returns plain Rust data. It has no text format, so any frontend can
 use it: a CLI, a TUI, a GUI, or an editor plugin.
 
+## Install
+
+```sh
+cargo add koil-core
+```
+
+It needs Rust 1.88 or newer.
+
 ## Example
 
 ```rust,no_run
@@ -164,4 +172,4 @@ drives too (`t` gives `T:/`).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/Barni228/koil-core/blob/main/LICENSE)

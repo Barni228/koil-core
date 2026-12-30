@@ -19,7 +19,7 @@ pub struct Trashed {
     pub original: PathBuf,
     /// Where to find it in the trash
     /// On macOS and the web it is the path inside the trash, on other systems it is
-    /// [`trash::TrashItem::id`]
+    /// `trash::TrashItem::id`
     #[serde(with = "crate::serde_path")]
     id: PathBuf,
     /// What tells it apart from what is trashed later at `id`, which is free again once the
@@ -31,9 +31,9 @@ pub struct Trashed {
 
 /// Whether what is at `path` can be moved to the trash: not where its volume has none, like a
 /// network share (SMB, on macOS and Windows) or, on Windows, a removable drive, nor what its
-/// trash does not take. [`trash`] refuses it, and koil deletes it for good only where user says
-/// so (the `for_good` of [`Koil::apply_only`](crate::Koil::apply_only) and the undos). A path
-/// that is not there yet is told by the closest dir it would be in
+/// trash does not take. [`trash`](fn@trash) refuses it, and koil deletes it for good only where
+/// user says so (the `for_good` of [`Koil::apply_only`](crate::Koil::apply_only) and the undos).
+/// A path that is not there yet is told by the closest dir it would be in
 /// macOS asks `NSFileManager` for the trash of its volume, which makes it if nothing was
 /// trashed there yet. On Windows only a fixed drive has a recycle bin, which user can turn off,
 /// and it takes nothing larger than it may hold, no path of 260 characters or more, and no name

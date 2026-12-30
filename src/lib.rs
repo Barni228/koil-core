@@ -968,7 +968,7 @@ impl Koil {
 
     /// [`Koil::apply`], but only the changes in `picked` (actions of [`Koil::changes`]), and
     /// every other change stays pending, where what was applied moved it (see
-    /// [`Diff::after_steps`]: a change inside a dir that was renamed is inside it where it is
+    /// `Diff::after_steps`: a change inside a dir that was renamed is inside it where it is
     /// now), under the ID of the path its file is at now
     /// A change that needs one that is not picked is not applied either (see
     /// [`Change::needs`]): it would fail (a rename onto a path that is still taken), or do
@@ -1409,7 +1409,7 @@ impl Koil {
     /// [`Koil::undo_only`], nothing changes if a step can not run
     /// ([`KoilError::UndoBlocked`]); if a step fails anyway, the steps that did not run stay
     /// in the history, and so do the changes pending now, where the steps that ran moved them
-    /// (see [`Diff::after_undo`]), as `pending` is not what is on disk then
+    /// (see `Diff::after_undo`), as `pending` is not what is on disk then
     /// What has no trash to go to is deleted for good only if it is in `for_good`, as
     /// [`Koil::undo_only`] does
     pub fn unapply(
