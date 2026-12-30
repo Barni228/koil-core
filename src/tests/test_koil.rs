@@ -1633,6 +1633,24 @@ fn test_deleted_dir_with_changes() {
     );
 }
 
+/// Nor is one that was discarded, once user's undo has it in the listing again
+#[test]
+fn test_deleted_dir_with_a_discarded_change() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("d")).unwrap();
+    let mut koil = Koil::default();
+    koil.open(temp.path().join("d")).unwrap();
+    koil.update(&[without_id("new")]).unwrap();
+    koil.open("..").unwrap();
+    koil.update(&[]).unwrap();
+    koil.open("d").unwrap();
+    let new = Action::CreateFile(koil.current_dir().join("new"));
+    koil.discard_only(&[new]).unwrap();
+    assert!(koil.listing().is_empty());
+    koil.update(&[without_id("new")]).unwrap();
+    assert!(koil.update(&[without_id("other")]).is_err());
+}
+
 #[test]
 fn test_into_deleted() {
     let into_deleted = |name: &str| EntryErrorKind::IntoDeleted(name.into());

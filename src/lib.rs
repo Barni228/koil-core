@@ -1042,7 +1042,9 @@ impl Koil {
         let discarded: Vec<Action> = (self.pick(|a| !picked.contains(a)).into_iter())
             .filter_map(|(action, kept)| (!kept).then_some(action))
             .collect();
+        let old = self.diff.clone();
         self.diff.without(&discarded);
+        self.keep_taken_out(&old);
         Ok(Report {
             changes: discarded.len(),
             warning: self.reopen()?,
