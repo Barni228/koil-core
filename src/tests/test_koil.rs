@@ -1304,6 +1304,61 @@ fn test_undo_a_changed_case() {
 }
 
 #[test]
+fn test_case_changed_by_another_program() {
+    let (_temp, mut koil) = koil_with(&["a", "b", "c", "d/", "d/x"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    let root = koil.current_dir().to_path_buf();
+    // each is still there by the name it had, so nothing says it was renamed
+    let to_case = |from: &str, to: &str| fs::rename(root.join(from), root.join(to)).unwrap();
+    let entries = [
+        with_id(id(&koil, "a"), "d/a"),
+        keep(&koil, "c"),
+        keep(&koil, "d/"),
+    ];
+    koil.update(&entries).unwrap();
+    to_case("a", "A");
+    to_case("b", "B");
+    to_case("c", "C");
+    koil.open(&root).unwrap();
+    // what is moved away and deleted is not listed as new, next to its change
+    assert_eq!(vec!["d/", "C"], names(&koil));
+    assert_eq!(vec!["delete B", "move A -> d/a"], changes(&koil));
+    koil.apply().unwrap();
+    assert_eq!(vec!["d/", "C"], names(&koil));
+    assert_eq!("a", fs::read_to_string(root.join("d/a")).unwrap());
+    koil.undo().unwrap();
+    assert_eq!(vec!["d/", "A", "B", "C"], names(&koil));
+
+    // the dir that a change is in
+    koil.open("d").unwrap();
+    koil.update(&[with_id(id(&koil, "x"), "y"), without_id("new")])
+        .unwrap();
+    to_case("d", "D");
+    koil.open(root.join("D")).unwrap();
+    assert_eq!(vec!["y", "new"], names(&koil));
+    assert_eq!(vec!["move x -> y", "create new"], changes(&koil));
+
+    // to a name that koil had for it before
+    koil.discard_only(&koil.compute_actions()).unwrap();
+    koil.open(&root).unwrap();
+    to_case("A", "a");
+    koil.open(&root).unwrap();
+    koil.update(&[
+        with_id(id(&koil, "a"), "z"),
+        keep(&koil, "B"),
+        keep(&koil, "C"),
+        keep(&koil, "D/"),
+    ])
+    .unwrap();
+    to_case("a", "A");
+    koil.open(&root).unwrap();
+    assert_eq!(vec!["D/", "B", "C", "z"], names(&koil));
+    assert_eq!(vec!["move A -> z"], changes(&koil));
+}
+
+#[test]
 fn test_same_rename_after_each_update() {
     // the listing sorts what is written, but what the entry is renamed to stays the same
     let (_temp, mut koil) = koil_with(&["a/", "b"]);

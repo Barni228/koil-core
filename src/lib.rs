@@ -2061,6 +2061,7 @@ impl Koil {
         let (paths, seen): (Vec<PathBuf>, Vec<Option<Seen>>) = (paths.into_iter())
             .filter(|(path, _)| !self.ignore.contains(path))
             .unzip();
+        self.respell(&paths);
         for (index, seen) in self.indexes_of(paths).into_iter().zip(seen) {
             self.current_listing.insert(index);
             if let Some(seen) = seen {

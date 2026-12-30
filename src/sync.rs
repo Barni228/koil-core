@@ -5,6 +5,7 @@ use crate::diff::Diff;
 use crate::disk;
 use crate::pattern::{LeftOut, Prune, View};
 use crate::sort::is_in_cloud;
+use crate::spelling::Spelling;
 use crate::{
     Entry, Id, Koil, Metadata, Settings, SortBy, Warning, on_disk, rebase, to_id, with_slashes,
 };
@@ -793,6 +794,64 @@ impl Koil {
                 return;
             };
             self.repoint(&gone, &to, None);
+        }
+    }
+
+    /// Has the changes follow what they are of to how it is written on disk now, in `paths`, which
+    /// were just read, and in the open dir, where another program renamed it only in case (see
+    /// [`Spelling`]). It is still there by the path it had, so nothing else tells that it was
+    /// renamed, and the listing would have it as a new entry, next to a change that it does not
+    /// show, which moves or deletes that same file
+    pub(crate) fn respell(&mut self, paths: &[PathBuf]) {
+        let spelling = Spelling::default();
+        let dir = self.current_dir.clone();
+        let (dir_key, depth) = (spelling.key(&dir).into_owned(), dir.components().count());
+        // the open dir, by how what was changed in it was written then
+        let dirs: BTreeSet<PathBuf> = (self.diff.with_id.keys())
+            .map(|&index| &self.ids[index])
+            .chain(self.diff.without_id.keys())
+            .filter(|path| !path.starts_with(&dir))
+            .map(|path| path.components().take(depth).collect::<PathBuf>())
+            .filter(|was| *spelling.key(was) == *dir_key)
+            .collect();
+        for was in dirs {
+            self.repoint(&was, &dir, None);
+        }
+        let mut changed: HashMap<&Path, usize> = (self.diff.with_id.keys())
+            .map(|&index| (self.ids[index].as_path(), index))
+            .filter(|(path, _)| path.starts_with(&dir))
+            .collect();
+        // most are written as they were, which takes no keys to tell
+        for path in paths {
+            if changed.is_empty() {
+                return;
+            }
+            changed.remove(path.as_path());
+        }
+        let changed: HashMap<PathBuf, usize> = (changed.into_iter())
+            .map(|(path, index)| (spelling.key(path).into_owned(), index))
+            .collect();
+        let mut respelled: HashMap<&Path, (usize, Option<usize>)> = (paths.iter())
+            .filter(|_| !changed.is_empty())
+            .filter_map(|path| Some((&**path, (*changed.get(&*spelling.key(path))?, None))))
+            .collect();
+        for (known, path) in self.ids.iter().enumerate() {
+            if let Some((_, id)) = respelled.get_mut(path.as_path()) {
+                *id = Some(known);
+            }
+        }
+        for (to, (index, known)) in respelled {
+            let from = self.ids[index].clone();
+            match known {
+                None => self.repoint(&from, to, Some(index)),
+                // a path koil knows is always its own ID
+                Some(known) if !self.diff.with_id.contains_key(&known) => {
+                    let mut diff = std::mem::take(&mut self.diff);
+                    diff.repoint(&from, to);
+                    self.rekey(diff);
+                }
+                Some(_) => {}
+            }
         }
     }
 
