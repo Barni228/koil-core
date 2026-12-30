@@ -1651,6 +1651,30 @@ fn test_deleted_dir_with_a_discarded_change() {
     assert!(koil.update(&[without_id("other")]).is_err());
 }
 
+/// A file written where it was takes the place of the new dir there, and of what went in that
+#[test]
+fn test_file_back_where_a_new_dir_is() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("e"), "e").unwrap();
+    let mut koil = Koil::default();
+    koil.open(temp.path()).unwrap();
+    let id = koil.listing()[0].id.unwrap();
+    for id in [id, id.moving()] {
+        koil.update(&[with_id(id.plain(), "e/f")]).unwrap();
+        koil.open(temp.path()).unwrap();
+        assert_eq!(koil.listing(), [without_id("e/")]);
+        koil.update(&[with_id(id, "e")]).unwrap();
+        assert!(!koil.has_changes());
+        // also what is new in it, when the file was deleted
+        koil.update(&[without_id("e/")]).unwrap();
+        koil.open("e").unwrap();
+        koil.update(&[without_id("new")]).unwrap();
+        koil.open("..").unwrap();
+        koil.update(&[with_id(id, "e")]).unwrap();
+        assert!(!koil.has_changes());
+    }
+}
+
 #[test]
 fn test_into_deleted() {
     let into_deleted = |name: &str| EntryErrorKind::IntoDeleted(name.into());

@@ -2361,11 +2361,21 @@ impl Koil {
         let view = self.view();
         let elsewhere = self.diff_elsewhere(&view);
         let old = std::mem::replace(&mut self.diff, elsewhere);
-        let dir = self.current_dir.clone();
-        let written = (without_id.iter().map(|(_, path, _)| path))
-            .chain(with_id.values().flatten().map(|(_, path)| path))
-            .map(|path| dir.join(path));
-        let stay = self.take_back(&old, &view, written);
+        // a file that is back where it was has no new dir there anymore, only the dirs it is in
+        let is_back = |index: usize, path: &Path| self.ids[index] == path && !self.is_dir_at(index);
+        let mut written: Vec<PathBuf> = (without_id.iter())
+            .map(|(_, path, _)| self.current_dir.join(path))
+            .collect();
+        for (&index, names) in &with_id {
+            for (_, path) in names {
+                let mut path = self.current_dir.join(path);
+                if old.with_id.contains_key(&index) && is_back(index, &path) {
+                    path.pop();
+                }
+                written.push(path);
+            }
+        }
+        let stay = self.take_back(&old, &view, written.into_iter());
 
         // what is left was written in other listings (or as a nested name, which no listing of
         // this view shows): each path it creates, by its key, and the index of the ID it creates it
