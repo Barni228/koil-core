@@ -2620,6 +2620,10 @@ fn test_glob_invalid() {
             "{glob} should be invalid"
         );
     }
+    // what is wrong with it, as globset says it
+    let error = koil.open("{a").unwrap_err();
+    let source = std::error::Error::source(&error).unwrap().to_string();
+    assert_eq!(globset::Glob::new("{a").unwrap_err().to_string(), source);
     let error = koil.open("[[:digit:]]").unwrap_err();
     let source = std::error::Error::source(&error).unwrap().to_string();
     assert!(source.contains("`[0-9]`"), "{source}");
@@ -2894,6 +2898,11 @@ fn test_regex_invalid() {
         koil.open("(file"),
         Err(OpenError::InvalidRegex { regex, .. }) if regex == "(file"
     ));
+    // what is wrong with it, as fancy-regex says it
+    let error = koil.open("(file").unwrap_err();
+    let source = std::error::Error::source(&error).unwrap().to_string();
+    let expected = fancy_regex::Regex::new("(file").unwrap_err().to_string();
+    assert_eq!(expected, source);
     // nothing changed
     assert_eq!(None, koil.pattern());
     assert_eq!(test_dir_listing(&koil), koil.listing());

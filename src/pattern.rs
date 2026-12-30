@@ -131,15 +131,16 @@ impl Pattern {
                 }
                 let (rest, dirs_only) = split_slash(glob);
                 Ok(Matcher::Glob {
-                    glob: glob_regex(&composed(rest)).map_err(|source| invalid(source.into()))?,
+                    glob: glob_regex(&composed(rest))
+                        .map_err(|source| invalid(GlobError::Syntax(source.into())))?,
                     dirs_only,
                     any_case: ignores_case(glob),
                 })
             }
             Pattern::Regex(regex) => {
-                let invalid = |source| OpenError::InvalidRegex {
+                let invalid = |source: fancy_regex::Error| OpenError::InvalidRegex {
                     regex: regex.clone(),
-                    source,
+                    source: source.into(),
                 };
                 // checked as it was written first, so errors point at what user wrote
                 Regex::new(regex).map_err(invalid)?;

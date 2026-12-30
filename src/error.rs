@@ -3,9 +3,13 @@
 //! Those that name paths have a `message`, which takes how to show them: a frontend shows them
 //! its own way (relative to the open dir, with `~`), without wording the messages again. What
 //! they are as text (`Display`) is that with full paths
+//!
+//! None of them has a type of a crate that koil uses, or a new version of that would break what
+//! uses koil, so what such a crate says is a `Box<dyn Error>`
 
 use crate::apply::{Blocked, Undo};
 use crate::{Action, Id, shown};
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::{fmt, io};
 
@@ -25,6 +29,7 @@ display_with_full_paths!(Warning, KoilError, OpenError, EntryErrorKind);
 
 /// Something that did not stop koil, but user should know about
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Warning {
     /// The open dir is neither on disk nor new in the diff anymore (when it is opened again,
     /// like after an apply), so its closest parent was opened instead
@@ -61,6 +66,7 @@ impl Warning {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum KoilError {
     IOError(#[from] io::Error),
 
@@ -226,6 +232,7 @@ fn stopped_message(done: usize, total: usize, partly: Option<String>, made: &str
 
 /// Why [`Koil::open`](crate::Koil::open) failed, nothing was changed
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum OpenError {
     Io(#[from] io::Error),
 
@@ -251,8 +258,9 @@ pub enum OpenError {
 
     InvalidRegex {
         regex: String,
+        /// What is wrong with it, to show to user
         #[source]
-        source: fancy_regex::Error,
+        source: Box<dyn Error + Send + Sync>,
     },
 
     /// Says only what `OverLimit` does, so that is not what caused it
@@ -290,9 +298,11 @@ impl OpenError {
 
 /// Why a glob is not valid, see [`OpenError::InvalidGlob`]
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GlobError {
+    /// What is wrong with it, to show to user
     #[error(transparent)]
-    Syntax(#[from] globset::Error),
+    Syntax(Box<dyn Error + Send + Sync>),
 
     /// The name of a POSIX class, like `digit` in `[[:digit:]]`, which globset does not
     /// support: it reads it as a class of `[:digt` and a `]`
@@ -320,6 +330,7 @@ fn posix_message(name: &str) -> String {
 
 /// Why [`Koil::update_and_open`](crate::Koil::update_and_open) failed, nothing was changed
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum UpdateOpenError {
     /// The entries can not be read
     #[error(transparent)]
@@ -331,6 +342,7 @@ pub enum UpdateOpenError {
 
 /// A pattern matched or searched more paths than [`Limits`](crate::Limits) allow
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum OverLimit {
     #[error("`{pattern}` matches more than {limit} paths")]
     Matches { pattern: String, limit: usize },
@@ -366,6 +378,7 @@ pub struct EntryError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum EntryErrorKind {
     UnknownId(Id),
 
@@ -482,6 +495,7 @@ pub struct EntryWarning {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum EntryWarningKind {
     #[error("`{name}` has `{chars}`, which can't be used in names on Windows")]
     WindowsCharacter { name: String, chars: String },
