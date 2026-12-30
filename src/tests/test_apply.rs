@@ -2562,19 +2562,26 @@ fn test_undo_move_to_another_filesystem() {
 }
 
 /// Opens the file at `path` as another program would for a moment (OneDrive to sync it, an
-/// antivirus to scan it), and lets go of it in a thread, a while after
+/// antivirus to scan it), until [`let_go`]
 /// `share` is what it lets others do with the file meanwhile (`FILE_SHARE_*`)
 #[cfg(windows)]
-fn hold(path: &Path, share: u32) -> std::thread::JoinHandle<()> {
+fn hold(path: &Path, share: u32) -> fs::File {
     use std::os::windows::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .share_mode(share)
         .open(path)
-        .unwrap();
+        .unwrap()
+}
+
+/// Lets go of what [`hold`] opened in a thread, a while after
+/// The while starts here, not at `hold`, as a check in between that Windows refuses a step can
+/// take longer than it: the shell, on a busy machine, trashed what was let go of by then
+#[cfg(windows)]
+fn let_go(held: fs::File) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
-        drop(file);
+        drop(held);
     })
 }
 
@@ -2597,12 +2604,14 @@ fn test_retry_while_open() {
     let held = hold(&dir.join("sub/y"), SHARE_ALL);
     let refused = fs::rename(&dir, &moved).unwrap_err();
     assert_eq!(Some(5), refused.raw_os_error(), "{refused}");
+    let held = let_go(held);
     let renamed = Action::Rename(dir.clone(), moved.clone()).run().unwrap();
     held.join().unwrap();
 
     let held = hold(&moved.join("sub/y"), SHARE_ALL);
     let refused = ::trash::delete(&moved).unwrap_err();
     assert!(matches!(refused, ::trash::Error::Os { .. }), "{refused}");
+    let held = let_go(held);
     let trashed = Action::DeleteDir(moved.clone()).run().unwrap();
     held.join().unwrap();
     assert!(!moved.exists());
@@ -2615,7 +2624,7 @@ fn test_retry_while_open() {
         })
         .max_by_key(|item| item.time_deleted)
         .unwrap();
-    let held = hold(&Path::new(&in_trash.id).join("sub/y"), SHARE_ALL);
+    let held = let_go(hold(&Path::new(&in_trash.id).join("sub/y"), SHARE_ALL));
     trashed.unwrap().run().unwrap();
     held.join().unwrap();
     renamed.unwrap().run().unwrap();
@@ -2636,12 +2645,13 @@ fn test_retry_never_overwrites() {
     let maker = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
         fs::write(c, "c").unwrap();
+        // only now, as `a` would be renamed if it was let go of before `c` is there
+        let_go(held).join().unwrap();
     });
     let error = Action::Rename(root.join("a"), root.join("c"))
         .run()
         .unwrap_err();
     maker.join().unwrap();
-    held.join().unwrap();
     assert_eq!(io::ErrorKind::AlreadyExists, error.kind(), "{error}");
     assert_eq!("a", fs::read_to_string(root.join("a")).unwrap());
     assert_eq!("c", fs::read_to_string(root.join("c")).unwrap());
