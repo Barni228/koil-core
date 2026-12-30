@@ -363,6 +363,20 @@ fn test_dir_replaced_from_two_dirs_down() {
     );
 }
 
+#[test]
+fn test_dir_goes_in_one_that_leaves_what_goes_in_it() {
+    // `B/x` leaves `B` before that goes in `A`, and takes `A` along
+    assert_eq!(
+        vec![
+            rename("B/x", ".B.koil0"),
+            rename("B", "A/B"),
+            rename("A", ".B.koil0/A"),
+            rename(".B.koil0", "C")
+        ],
+        plan_actions(&[rename("A", "B/x/A"), rename("B", "A/B"), rename("B/x", "C")])
+    );
+}
+
 // --- ADD ----------------------------------------------------------------
 
 #[test]

@@ -1,6 +1,6 @@
-use crate::Action;
 use crate::names::MAX_NAME_BYTES;
 use crate::spelling::Spelling;
+use crate::{Action, rebase};
 use pathfinding::prelude::*;
 use std::{
     cmp::Ord,
@@ -66,6 +66,20 @@ fn plan(
         };
         // the temp path is not on disk yet, but is what is moved there
         let moved_dir = is_dir(first.path());
+        // what goes in the dir that is moved there goes in it there
+        if let (Action::Rename(from, _), true) = (&first, moved_dir) {
+            for action in &mut rest {
+                if let Action::CreateFile(to)
+                | Action::CreateDir(to)
+                | Action::Rename(_, to)
+                | Action::Copy(_, to) = action
+                    && to != from
+                    && let Some(inside) = rebase(to, from, &tmp)
+                {
+                    *to = inside;
+                }
+            }
+        }
         let is_dir = |path: &Path| match path == tmp {
             true => moved_dir,
             false => is_dir(path),

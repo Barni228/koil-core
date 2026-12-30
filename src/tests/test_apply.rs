@@ -1883,6 +1883,33 @@ fn test_copy_to_a_path_moved_into_it() {
 }
 
 #[test]
+fn test_dir_goes_in_one_that_leaves_what_goes_in_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b/x")).unwrap();
+    fs::write(root.join("a/in_a"), "").unwrap();
+    fs::write(root.join("b/in_b"), "").unwrap();
+    fs::write(root.join("b/x/in_x"), "").unwrap();
+    let mut koil = Koil::default();
+    koil.open(root.join("b")).unwrap();
+    let [x, in_b] = ["x", "in_b"].map(|name| id(&koil, name));
+    koil.update(&[with_id(in_b, "in_b")]).unwrap();
+    koil.open(root).unwrap();
+    let [a, b] = ["a", "b"].map(|name| id(&koil, name));
+    koil.update(&[with_id(a, "b/x/a"), with_id(b, "a/b"), with_id(x, "c")])
+        .unwrap();
+    koil.apply().unwrap();
+    for file in ["c/in_x", "c/a/in_a", "c/a/b/in_b"] {
+        assert!(root.join(file).exists(), "{file}");
+    }
+    koil.undo().unwrap();
+    for file in ["b/x/in_x", "a/in_a", "b/in_b"] {
+        assert!(root.join(file).exists(), "{file}");
+    }
+}
+
+#[test]
 fn test_dir_replaced_by_one_inside() {
     for renamed in [false, true] {
         let temp = test_temp_dir();
