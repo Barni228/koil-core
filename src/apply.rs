@@ -38,9 +38,15 @@ impl Action {
     /// [`Action::run`], telling `progress` what it copies, until that stops it, and then nothing
     /// was changed
     pub(crate) fn run_telling(&self, progress: &Progress) -> io::Result<Option<Undo>> {
+        // what the system says of that differs, as that access is denied, for a file where a dir
+        // is on Windows
+        let is_taken = |path: &Path, err: io::Error| match on_disk(path) {
+            true => already_exists(path),
+            false => err,
+        };
         let undo = match self {
             Action::CreateFile(n) => {
-                fs::File::create_new(real(n))?;
+                fs::File::create_new(real(n)).map_err(|err| is_taken(n, err))?;
                 Undo::Trash(n.clone())
             }
             Action::CreateDir(n) => {
@@ -49,7 +55,7 @@ impl Action {
                     return Ok(None);
                 }
                 let first = first_missing(n);
-                fs::create_dir_all(real(n))?;
+                fs::create_dir_all(real(n)).map_err(|err| is_taken(n, err))?;
                 Undo::Trash(first)
             }
             Action::DeleteFile(n) | Action::DeleteDir(n) => Undo::Restore(trash::trash(n)?),

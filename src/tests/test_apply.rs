@@ -1920,6 +1920,27 @@ fn is_refused_whole(koil: &mut Koil, root: &Path) -> bool {
 }
 
 #[test]
+fn test_create_where_something_is() {
+    // Windows says that access is denied, for a file where a dir is
+    let temp = tempfile::tempdir().unwrap();
+    let (file, dir) = (temp.path().join("file"), temp.path().join("dir"));
+    fs::write(&file, "").unwrap();
+    fs::create_dir(&dir).unwrap();
+    for (action, path) in [
+        (Action::CreateFile(dir.clone()), dir),
+        (Action::CreateFile(file.clone()), file.clone()),
+        (Action::CreateDir(file.clone()), file),
+    ] {
+        let error = action.run().unwrap_err();
+        assert_eq!(io::ErrorKind::AlreadyExists, error.kind());
+        assert_eq!(
+            format!("`{}` already exists", shown(&path)),
+            error.to_string()
+        );
+    }
+}
+
+#[test]
 fn test_refused_before_a_copy_into_itself() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
