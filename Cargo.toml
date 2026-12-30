@@ -40,11 +40,14 @@ regex-automata = { version = "0.4.13", default-features = false, features = [
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-# from 5.4.1 it leaves what Windows' bin does not take, which it deleted for good
-trash = "5.4.2"
 typed-builder = "0.23.2"
 # an accent as one character with its letter, or as one of its own, which macOS' apps write
 unicode-normalization = "0.1.26"
+
+# koil trashes on macOS and the web itself (see `trash.rs`)
+# from 5.4.1 it leaves what Windows' bin does not take, which it deleted for good
+[target.'cfg(not(any(target_os = "macos", target_os = "emscripten")))'.dependencies]
+trash = "5.4.2"
 
 # `trash` can not restore on macOS, so koil trashes there itself, to know where the item went,
 # and asks for the trash of a volume, as a share has none
