@@ -122,12 +122,15 @@ impl Koil {
     /// with the dir would lose more than the entry says, but where something else is put there in
     /// another listing, which takes its place (see [`Diff::stay`]): applying both would fail
     /// halfway
+    /// So is what goes in another dir that was to be at one of `files_back`, the files of the
+    /// listing that are where they were again: moved there, it has no entry anymore either
     /// Gives the indexes of those that stay now, which have no entry either
     pub(crate) fn take_back(
         &mut self,
         old: &Diff,
         view: &View,
         written: impl Iterator<Item = PathBuf>,
+        files_back: Vec<PathBuf>,
     ) -> HashSet<usize> {
         let mut stay = HashSet::new();
         // nothing goes anywhere else
@@ -138,6 +141,7 @@ impl Koil {
         let mut gone: BTreeSet<PathBuf> = new.map(|(path, _)| path.clone()).collect();
         gone.extend(old.missing_parents());
         gone.retain(|dir| view.contains(dir, true));
+        gone.extend(files_back);
         if gone.is_empty() {
             return stay;
         }

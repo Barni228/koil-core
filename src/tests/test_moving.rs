@@ -274,6 +274,38 @@ fn test_place_taken_in_a_moved_dir() {
     }
 }
 
+/// A file that is written back where a dir was to go is one, so nothing can go in it
+#[test]
+fn test_back_where_a_dir_was() {
+    let (_temp, mut koil, _) = setup();
+    koil.open("../from").unwrap();
+    let (x, y, dir) = (id(&koil, "x"), id(&koil, "y"), keep(&koil, "dir/"));
+    let other = koil.current_dir().parent().unwrap().join("other");
+    let other = koil.ids_for(vec![other])[0].moving();
+    // `y` goes in `other`, which takes the place of the file `x`
+    let entries = [with_id(y, "x/y"), with_id(other, "x/"), dir.clone()];
+    koil.update(&entries).unwrap();
+    for x in [x, x.moving()] {
+        for entries in [
+            vec![with_id(y, "x/y"), with_id(x, "x"), dir.clone()],
+            vec![with_id(x, "x"), with_id(y, "x/y"), dir.clone()],
+        ] {
+            let refused = koil.clone().update(&entries).unwrap_err();
+            let expected = EntryErrorKind::NotADirectory("x".into());
+            assert!(refused.errors.iter().any(|e| e.kind == expected));
+        }
+    }
+    // read again, `y` is no line here, but `other`'s, and is where it was once `x` is
+    for x in [x, x.moving()] {
+        koil.update(&entries).unwrap();
+        koil.open("../from").unwrap();
+        assert_eq!(vec![dir.clone(), with_id(other, "x/")], koil.listing());
+        koil.update(&[dir.clone(), with_id(x, "x")]).unwrap();
+        assert!(!koil.has_changes());
+        assert_eq!(3, koil.listing().len());
+    }
+}
+
 /// Moved in a new dir, whose entry is deleted then, it stays, also if it is copied elsewhere
 #[test]
 fn test_moved_in_a_dir_not_made() {
