@@ -3,6 +3,7 @@ use crate::spelling::Spelling;
 use crate::{Action, rebase};
 use pathfinding::prelude::*;
 use std::{
+    cell::LazyCell,
     cmp::Ord,
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
@@ -33,11 +34,14 @@ fn plan(
     breaks: usize,
 ) -> Vec<Action> {
     let mut result = Vec::new();
-    // the paths an action creates or removes, which a temp path can not be
-    let used: HashSet<&Path> = (actions.iter())
-        .flat_map(|a| a.creates().into_iter().chain(a.removes()))
-        .collect();
-    let taken = |path: &Path| exists(path) || used.contains(path);
+    // the paths an action creates or removes, which a temp path can not be, also in another case:
+    // `a` and `A` can both need one, in one cycle
+    let spelling = Spelling::default();
+    let used = LazyCell::new(|| -> HashSet<PathBuf> {
+        let paths = actions.iter().flat_map(|a| [a.creates(), a.removes()]);
+        (paths.flatten().map(|path| spelling.key(path).into_owned())).collect()
+    });
+    let taken = |path: &Path| exists(path) || used.contains(&*spelling.key(path));
 
     for cycle in order(actions, is_dir) {
         if cycle.len() == 1 {

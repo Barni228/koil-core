@@ -1386,6 +1386,27 @@ fn test_undo_the_open_dirs_changed_case() {
 }
 
 #[test]
+fn test_temp_names_in_two_cases() {
+    // `E` goes in the dir that is copied to `e`, and each waits in a temp path next to it
+    let (_temp, mut koil) = koil_with(&["a", "E", "g/", "g/x"]);
+    let root = koil.current_dir().to_path_buf();
+    let e = id(&koil, "E");
+    let entries = [
+        keep(&koil, "a"),
+        keep(&koil, "g/"),
+        with_id(id(&koil, "g"), "e/"),
+        with_id(e, "copy"),
+        with_id(e, "e/D/b"),
+    ];
+    koil.update(&entries).unwrap();
+    koil.apply().unwrap();
+    assert_eq!("E", fs::read_to_string(root.join("e/D/b")).unwrap());
+    assert_eq!("g/x", fs::read_to_string(root.join("e/x")).unwrap());
+    koil.undo().unwrap();
+    assert_eq!(vec!["g/", "E", "a"], names(&koil));
+}
+
+#[test]
 fn test_same_rename_after_each_update() {
     // the listing sorts what is written, but what the entry is renamed to stays the same
     let (_temp, mut koil) = koil_with(&["a/", "b"]);
