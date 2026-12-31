@@ -802,6 +802,8 @@ impl Koil {
     /// [`Spelling`]). It is still there by the path it had, so nothing else tells that it was
     /// renamed, and the listing would have it as a new entry, next to a change that it does not
     /// show, which moves or deletes that same file
+    /// The steps of undo stay as they are: they find what they are of however it is written, and
+    /// one that puts back the case of the open dir, which koil itself renamed, has to say both
     pub(crate) fn respell(&mut self, paths: &[PathBuf]) {
         let spelling = Spelling::default();
         let dir = self.current_dir.clone();
@@ -815,7 +817,7 @@ impl Koil {
             .filter(|was| *spelling.key(was) == *dir_key)
             .collect();
         for was in dirs {
-            self.repoint(&was, &dir, None);
+            self.repoint_changes(&was, &dir, None);
         }
         let mut changed: HashMap<&Path, usize> = (self.diff.with_id.keys())
             .map(|&index| (self.ids[index].as_path(), index))
@@ -843,7 +845,7 @@ impl Koil {
         for (to, (index, known)) in respelled {
             let from = self.ids[index].clone();
             match known {
-                None => self.repoint(&from, to, Some(index)),
+                None => self.repoint_changes(&from, to, Some(index)),
                 // a path koil knows is always its own ID
                 Some(known) if !self.diff.with_id.contains_key(&known) => {
                     let mut diff = std::mem::take(&mut self.diff);
@@ -864,6 +866,12 @@ impl Koil {
     /// be inside it, so they are not all looked at (a thousand files renamed at once took a
     /// second)
     fn repoint(&mut self, from: &Path, to: &Path, index: Option<usize>) {
+        self.repoint_changes(from, to, index);
+        self.repoint_steps(from, to);
+    }
+
+    /// [`Koil::repoint`], but for the steps of undo
+    fn repoint_changes(&mut self, from: &Path, to: &Path, index: Option<usize>) {
         let follow = |path: &mut PathBuf| {
             if let Some(new) = rebase(path, from, to) {
                 *path = new;
@@ -892,6 +900,15 @@ impl Koil {
         for diff in self.diffs_mut() {
             diff.repoint(from, to);
         }
+    }
+
+    /// [`Koil::repoint`], for the steps of undo alone
+    fn repoint_steps(&mut self, from: &Path, to: &Path) {
+        let follow = |path: &mut PathBuf| {
+            if let Some(new) = rebase(path, from, to) {
+                *path = new;
+            }
+        };
         let undoes =
             |step: &Undo| matches!(step, Undo::Rename(at, back) if at == to && back == from);
         let by = (self.undo.iter()).rposition(|applied| applied.steps.iter().any(undoes));

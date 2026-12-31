@@ -1359,6 +1359,33 @@ fn test_case_changed_by_another_program() {
 }
 
 #[test]
+fn test_undo_the_open_dirs_changed_case() {
+    let (_temp, mut koil) = koil_with(&["a", "d/", "d/e/"]);
+    if !ignores_case(&koil) {
+        return;
+    }
+    let root = koil.current_dir().to_path_buf();
+    koil.open("d").unwrap();
+    koil.update(&[with_id(id(&koil, "e"), "E/")]).unwrap();
+    koil.open("e").unwrap();
+    koil.update(&[without_id("f")]).unwrap();
+    // only the dir's rename, so what is in it is left, by how it is written now
+    let rename = |a: &Action| matches!(a, Action::Rename(..));
+    let picked: Vec<Action> = koil.compute_actions().into_iter().filter(rename).collect();
+    koil.apply_only(&picked, &[]).unwrap();
+    let in_d = || -> Vec<_> {
+        let entries = fs::read_dir(root.join("d")).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect()
+    };
+    assert_eq!(vec!["E"], in_d());
+    assert_eq!(vec!["f"], names(&koil));
+    koil.apply().unwrap();
+    koil.undo().unwrap();
+    koil.undo().unwrap();
+    assert_eq!(vec!["e"], in_d());
+}
+
+#[test]
 fn test_same_rename_after_each_update() {
     // the listing sorts what is written, but what the entry is renamed to stays the same
     let (_temp, mut koil) = koil_with(&["a/", "b"]);
