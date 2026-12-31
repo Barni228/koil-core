@@ -1995,6 +1995,41 @@ fn test_refused_before_something_goes_in_a_file() {
 }
 
 #[test]
+fn test_refused_before_a_copy_has_what_goes_there() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["a", "z"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    for file in ["a/e", "x", "y"] {
+        fs::write(root.join(file), file).unwrap();
+    }
+    let mut koil = Koil::default();
+    koil.open(root).unwrap();
+    let a = id(&koil, "a");
+    koil.open("a").unwrap();
+    let e = id(&koil, "e");
+    koil.open(root).unwrap();
+    // `a/e` goes away, so there is room for `x` in what `a` is renamed to
+    koil.update(&[
+        with_id(a, "b"),
+        keep(&koil, "z/"),
+        with_id(e.moving(), "f"),
+        with_id(id(&koil, "x"), "b/e"),
+        with_id(id(&koil, "y"), "y2"),
+    ])
+    .unwrap();
+    let mut whole = koil.clone();
+    whole.apply().unwrap();
+    assert_eq!("x", fs::read_to_string(root.join("b/e")).unwrap());
+    whole.undo().unwrap();
+    // but `b` is a copy once `a` goes somewhere else, with all that is in it now
+    koil.open("z").unwrap();
+    koil.update(&[with_id(a.moving(), "a")]).unwrap();
+    assert!(is_refused_whole(&mut koil, root));
+}
+
+#[test]
 fn test_dir_replaced_by_one_inside() {
     for renamed in [false, true] {
         let temp = test_temp_dir();

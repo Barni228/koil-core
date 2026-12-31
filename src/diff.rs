@@ -941,3 +941,57 @@ pub fn goes_in_a_file(actions: &[Action]) -> Option<(&Action, &Path)> {
         (!disk::is_dir(file)).then_some((action, *file))
     })
 }
+
+/// The first of `actions` that puts something where a dir that others copy or rename brings
+/// something with it: `update` rejects it in the listing where one of them is written (see
+/// `Koil::clashes`), but a dir can become a copy, which has all that is in it, in another listing,
+/// where it is moved to after
+pub fn goes_where_brought(actions: &[Action]) -> Option<&Action> {
+    let spelling = Spelling::default();
+    let key = |path: &Path| spelling.key(path).into_owned();
+    // each dir by where it goes, and whether it stays where it is too
+    let brings: HashMap<PathBuf, (&Path, bool)> = (actions.iter())
+        .filter_map(|action| match action {
+            Action::Rename(from, to) => Some((from, to, false)),
+            Action::Copy(from, to) => Some((from, to, true)),
+            _ => None,
+        })
+        .filter(|(from, ..)| disk::is_dir(from))
+        .map(|(from, to, copied)| (key(to), (from.as_path(), copied)))
+        .collect();
+    if brings.is_empty() {
+        return None;
+    }
+    let removed: HashSet<PathBuf> = actions
+        .iter()
+        .filter_map(Action::removes)
+        .map(key)
+        .collect();
+    (actions.iter()).find(|action| {
+        let Some(path) = action.creates() else {
+            return false;
+        };
+        let around = || path.ancestors().skip(1);
+        let Some((dir, &(source, copied))) =
+            around().find_map(|dir| Some((dir, brings.get(&*spelling.key(dir))?)))
+        else {
+            return false;
+        };
+        // what is written in a dir that is there now goes in that one
+        if around()
+            .find(|p| disk::is_dir(p))
+            .is_some_and(|p| p.starts_with(dir))
+        {
+            return false;
+        }
+        let there = rebase(path, dir, source).expect("the dir is around it");
+        // a copy is made before anything in it changes
+        let goes = || {
+            (there.ancestors().take_while(|p| *p != source))
+                .any(|p| removed.contains(&*spelling.key(p)))
+        };
+        // `mkdir -p` does nothing to a dir that is already there
+        let is_same = matches!(action, Action::CreateDir(_)) && disk::is_dir(&there);
+        on_disk(&there) && !is_same && (copied || !goes())
+    })
+}

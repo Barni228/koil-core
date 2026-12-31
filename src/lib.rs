@@ -2778,26 +2778,31 @@ fn can_delete(actions: &[Action], for_good: &ForGood) -> Result<(), KoilError> {
 
 /// Fails with [`KoilError::ApplyFailed`] if one of `actions`, which none of ran yet, moves or
 /// copies a dir into itself (see [`diff::goes_into_itself`]), or puts something in what others
-/// have as a file (see [`diff::goes_in_a_file`]), which would fail halfway
+/// have as a file (see [`diff::goes_in_a_file`]), or where they put another (see
+/// [`diff::goes_where_brought`]), which would fail halfway
 fn can_run(actions: &[Action]) -> Result<(), KoilError> {
-    let refused = |action: &Action, source| {
-        Err(KoilError::ApplyFailed {
+    let refused = disk::once(|| {
+        if let Some(action @ (Action::Rename(from, to) | Action::Copy(from, to))) =
+            diff::goes_into_itself(actions)
+        {
+            return Some((action, apply::into_itself(from, to)));
+        }
+        if let Some((action, file)) = diff::goes_in_a_file(actions) {
+            return Some((action, apply::not_a_dir(file)));
+        }
+        let action = diff::goes_where_brought(actions)?;
+        Some((action, apply::already_exists(action.creates()?)))
+    });
+    match refused {
+        Some((action, source)) => Err(KoilError::ApplyFailed {
             action: action.clone(),
             done: 0,
             total: actions.len(),
             partly: false,
             source,
-        })
-    };
-    if let Some(action @ (Action::Rename(from, to) | Action::Copy(from, to))) =
-        diff::goes_into_itself(actions)
-    {
-        return refused(action, apply::into_itself(from, to));
+        }),
+        None => Ok(()),
     }
-    if let Some((action, file)) = diff::goes_in_a_file(actions) {
-        return refused(action, apply::not_a_dir(file));
-    }
-    Ok(())
 }
 
 /// Leave out of `picked` every item that needs one that is not picked, also through others,

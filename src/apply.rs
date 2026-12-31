@@ -1572,7 +1572,7 @@ pub(crate) fn not_a_dir(path: &Path) -> io::Error {
     )
 }
 
-fn already_exists(path: &Path) -> io::Error {
+pub(crate) fn already_exists(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
         format!("`{}` already exists", shown(path)),
